@@ -1,0 +1,32 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unittest:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: ubuntu-22.04
+            python: "3.9"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Compile
+        run: >
+          python -m py_compile
+          hh_config.py hh_storage.py hh_mailbox.py hh_filters.py
+          hh_scout.py hh_ai.py hh_resume.py hh_daily.py
+      - name: Unit tests
+        run: >
+          python -m unittest
+          test_hh_scout.py test_hh_modules.py test_hh_daily.py test_hh_ai.py

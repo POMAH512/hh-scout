@@ -1,0 +1,54 @@
+services:
+  hh-scout:
+    build: .
+    image: hh-scout:local
+    container_name: hh-scout
+    restart: unless-stopped
+    init: true
+    command: ["python", "/app/hh_daily.py", "--loop"]
+    environment:
+      TZ: Europe/Moscow
+      PYTHONUNBUFFERED: "1"
+      HH_DATA_DIR: /data
+      HH_MAILBOX_TO_BOT: /mailbox/to_bot
+      HH_MAILBOX_TO_HH: /mailbox/to_hh
+      HH_CHAT_ID: "${HH_CHAT_ID:-}"
+      HH_SCHEDULE: "${HH_SCHEDULE:-09:00,15:00,21:00}"
+      HH_SEARCH_LIMIT: "${HH_SEARCH_LIMIT:-25}"
+      HH_RECOMMEND_LIMIT: "${HH_RECOMMEND_LIMIT:-50}"
+      HH_RECOMMEND_PAGES: "${HH_RECOMMEND_PAGES:-1}"
+      # ИИ-анализ отчёта (отключение: HH_AI_ENABLED=false)
+      HH_AI_ENABLED: "${HH_AI_ENABLED:-false}"
+      HH_AI_PROVIDER: "${HH_AI_PROVIDER:-opencode-go}"
+      HH_AI_BASE_URL: "${HH_AI_BASE_URL:-https://opencode.ai/inference/go/openai/v1}"
+      HH_AI_MODEL: "${HH_AI_MODEL:-glm-5.3-flash}"
+      HH_AI_API_KEY_FILE: "${HH_AI_API_KEY_FILE:-/data/llm_api_key}"
+      HH_AI_PREFERENCES_PATH: "${HH_AI_PREFERENCES_PATH:-/app/candidate_preferences.md}"
+      HH_AI_TIMEOUT_SECONDS: "${HH_AI_TIMEOUT_SECONDS:-120}"
+      HH_AI_TOTAL_TIMEOUT_SECONDS: "${HH_AI_TOTAL_TIMEOUT_SECONDS:-600}"
+      HH_AI_BATCH_SIZE: "${HH_AI_BATCH_SIZE:-5}"
+      HH_AI_MAX_VACANCIES: "${HH_AI_MAX_VACANCIES:-0}"
+      HH_AI_MAX_OUTPUT_TOKENS: "${HH_AI_MAX_OUTPUT_TOKENS:-3000}"
+      HH_AI_MAX_INPUT_CHARS: "${HH_AI_MAX_INPUT_CHARS:-90000}"
+      HH_AI_RUN_TOKEN_LIMIT: "${HH_AI_RUN_TOKEN_LIMIT:-300000}"
+      HH_AI_MONTH_TOKEN_LIMIT: "${HH_AI_MONTH_TOKEN_LIMIT:-0}"
+      HH_AI_RUN_COST_LIMIT: "${HH_AI_RUN_COST_LIMIT:-0}"
+      HH_AI_MONTH_COST_LIMIT: "${HH_AI_MONTH_COST_LIMIT:-0}"
+      HH_AI_PRICE_INPUT_PER_MTOK: "${HH_AI_PRICE_INPUT_PER_MTOK:-0.15}"
+      HH_AI_PRICE_OUTPUT_PER_MTOK: "${HH_AI_PRICE_OUTPUT_PER_MTOK:-0.50}"
+      HH_AI_EST_CHARS_PER_TOKEN: "${HH_AI_EST_CHARS_PER_TOKEN:-2.0}"
+      HH_AI_USER_AGENT: "${HH_AI_USER_AGENT:-curl/8.5.0}"
+    volumes:
+      - ./data:/data
+      # По умолчанию используется пример критериев; для своих критериев:
+      # скопируйте candidate_preferences.example.md -> candidate_preferences.md
+      # и задайте HH_PREFERENCES_FILE=./candidate_preferences.md в .env.
+      - ${HH_PREFERENCES_FILE:-./candidate_preferences.example.md}:/app/candidate_preferences.md:ro
+      # Файловый mailbox: можно указать свои хостовые каталоги в .env.
+      - ${HH_MAILBOX_TO_BOT_HOST:-./mailbox/to_bot}:/mailbox/to_bot
+      - ${HH_MAILBOX_TO_HH_HOST:-./mailbox/to_hh}:/mailbox/to_hh
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

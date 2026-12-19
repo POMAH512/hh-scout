@@ -1,0 +1,39 @@
+# Секреты и локальная конфигурация
+.env
+.env.*
+!.env.example
+candidate_preferences.md
+llm_api_key
+*.key
+*.pem
+session_cookie.txt
+token.json
+config.json
+
+# Рабочие данные, отчёты, вложения и резервные копии
+data/
+mailbox/
+reports/
+backups/
+*.bak
+*.bak-*
+*.log
+
+# Локальные инструкции и заметки
+AGENTS.md
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# ОС и редакторы
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

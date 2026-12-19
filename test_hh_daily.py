@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""Локальные офлайн-тесты hh_daily.py (сеть не используется)."""
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from unittest import mock
+
+import hh_scout as hs
+import hh_daily as hd
+from test_hh_scout import raw_list_item, raw_vacancy
+
+
+def make_vacancy(vid="10"):
+    return hs.site_vacancy(raw_vacancy(vid))
+
+
+class DailyBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.data = self.root / "data"
+        self.to_bot = self.root / "to_bot"
+        self.to_hh = self.root / "to_hh"
+        self.data.mkdir()
+        self.to_bot.mkdir()
+        self.to_hh.mkdir()
+        self.saved = {}
+        names = [
+            "DATA_DIR", "REPORTS_DIR", "DAILY_STATE", "PENDING", "LOCK_PATH",
+            "SEEN_PATH", "HISTORY_PATH", "CONFIG_PATH", "COOKIE_PATH",
+            "TO_BOT", "TO_HH", "CHAT_ID", "SEARCH_LIMIT", "REC_LIMIT",
+            "RETRY_ATTEMPTS", "RETRY_BASE", "RETRY_FACTOR", "RETRY_MAX",
+        ]
+        for name in names:
+            self.saved[name] = getattr(hd, name)
+        hd.DATA_DIR = self.data
+        hd.REPORTS_DIR = self.data / "reports"
+        hd.DAILY_STATE = self.data / "daily_state.json"
+        hd.PENDING = self.data / "pending_delivery.json"
+        hd.LOCK_PATH = self.data / "run.lock"
+        hd.SEEN_PATH = self.data / "seen.json"
+        hd.HISTORY_PATH = self.data / "negotiations_history.json"
+        hd.CONFIG_PATH = self.data / "config.json"
+        hd.COOKIE_PATH = self.data / "session_cookie.txt"
+        hd.TO_BOT = self.to_bot
+        hd.TO_HH = self.to_hh
+        hd.CHAT_ID = 123456789
+        self._old_hs_paths = (hs.SEEN, hs.HISTORY, hs.CONFIG, hs.DATA)
+        hs.SEEN = hd.SEEN_PATH
+        hs.HISTORY = hd.HISTORY_PATH
+        hs.CONFIG = hd.CONFIG_PATH
+        hs.DATA = hd.DATA_DIR
+
+    def tearDown(self):
+        for name, value in self.saved.items():
+            setattr(hd, name, value)
+        hs.SEEN, hs.HISTORY, hs.CONFIG, hs.DATA = self._old_hs_paths
+        self.tmp.cleanup()
+
+
+class ScheduleAndRetryTests(unittest.TestCase):
+    def test_schedule_parse_and_next_slot(self):
+        slots = hd.parse_schedule("15:00, 09:00,21:00")
+        self.assertEqual(slots, [(9, 0), (15, 0), (21, 0)])
+        tz = timezone(timedelta(hours=3))
+        now = datetime(2026, 12, 17, 9, 0, 1, tzinfo=tz)
+        self.assertEqual(hd.next_slot_local(now, slots),
+                         datetime(2026, 12, 17, 15, 0, tzinfo=tz))
+        late = datetime(2026, 12, 17, 21, 30, tzinfo=tz)
+        self.assertEqual(hd.next_slot_local(late, slots),
+                         datetime(2026, 12, 18, 9, 0, tzinfo=tz))
+
+    def test_backoff_grows_x2(self):
+        old_base, old_factor, old_max = hd.RETRY_BASE, hd.RETRY_FACTOR, hd.RETRY_MAX
+        try:
+            hd.RETRY_BASE, hd.RETRY_FACTOR, hd.RETRY_MAX = 2.0, 2.0, 60.0
+            d1 = hd.backoff_delay(1, base=2, factor=2, cap=60)
+            d2 = hd.backoff_delay(2, base=2, factor=2, cap=60)
+            d3 = hd.backoff_delay(3, base=2, factor=2, cap=60)
+            self.assertTrue(2.0 <= d1 <= 2.2)
+            self.assertTrue(4.0 <= d2 <= 4.4)
+            self.assertTrue(8.0 <= d3 <= 8.8)
+        finally:
+            hd.RETRY_BASE, hd.RETRY_FACTOR, hd.RETRY_MAX = old_base, old_factor, old_max
+
+    def test_error_classification(self):
+        kind, err = hd._classify_error(hs.APIError(429, retry_after=120))
+        self.assertEqual(kind, "block")
+        self.assertEqual(err.retry_after, 120)
+        self.assertEqual(hd._classify_error(hs.APIError(403))[0], "block")
+        self.assertEqual(hd._classify_error(hs.APIError(500))[0], "retry")
+        self.assertEqual(hd._classify_error(hs.ScoutError(
+            "hh.ru показал проверку (CAPTCHA)."))[0], "block")
+        self.assertEqual(hd._classify_error(hs.ScoutError(
+            "Не удалось подключиться к hh.ru."))[0], "retry")
+
+
+class MailboxTests(DailyBase):
+    def test_deliver_batch_atomic_and_state(self):
+        payload = hd.document_payload("hh_daily_test.md", "# report", "caption")
+        state = {"daily_state": {"x": 1}, "seen": ["10"], "history": {"topics": {}}}
+        self.assertTrue(hd.deliver_batch([payload], state))
+        files = list(self.to_bot.glob("msg-*.json"))
+        self.assertEqual(len(files), 1)
+        saved = json.loads(files[0].read_text(encoding="utf-8"))
+        self.assertEqual(saved["type"], "document")
+        self.assertEqual(saved["filename"], "hh_daily_test.md")
+        self.assertFalse(list(self.to_bot.glob(".tmp-*")))
+        self.assertFalse(hd.PENDING.exists())
+        self.assertEqual(json.loads(hd.DAILY_STATE.read_text(encoding="utf-8")), {"x": 1})
+        self.assertEqual(json.loads(hd.SEEN_PATH.read_text(encoding="utf-8")), ["10"])
+
+    def test_recover_pending_completes_rename_and_state(self):
+        tmp_name = ".tmp-x-0.json"
+        final_name = "msg-x-0.json"
+        (self.to_bot / tmp_name).write_text(json.dumps({"chat_id": 1, "type": "text", "text": "hi"}), encoding="utf-8")
+        snapshot = {"daily_state": {"recovered": True}, "seen": ["1"], "history": {"topics": {}}}
+        hd.write_json_atomic(hd.PENDING, {
+            "items": [{"tmp": tmp_name, "final": final_name}],
+            "state": snapshot,
+        })
+        self.assertTrue(hd.recover_pending())
+        self.assertTrue((self.to_bot / final_name).exists())
+        self.assertFalse((self.to_bot / tmp_name).exists())
+        self.assertFalse(hd.PENDING.exists())
+        self.assertEqual(json.loads(hd.DAILY_STATE.read_text(encoding="utf-8")),
+                         {"recovered": True})
+
+
+class _FakeSearchSite:
+    def __init__(self, items, vacancies):
+        self.items = items
+        self.vacancies = vacancies
+        self.search_calls = 0
+
+    def search_page(self, query, area, remote_only, page=0, search_field="name"):
+        self.search_calls += 1
+        return self.items, {}
+
+    def vacancy(self, vid):
+        return self.vacancies[vid]
+
+
+class CollectSearchSortingTests(unittest.TestCase):
+    def _site(self, items):
+        vacancies = {
+            str(i["vacancyId"]): hs.site_vacancy(raw_vacancy(
+                str(i["vacancyId"]), name=i["name"],
+                area={"name": i["area"]["name"]}, workFormats=["REMOTE"]))
+            for i in items
+        }
+        return _FakeSearchSite(items, vacancies)
+
+    def test_priority_freshness_remote(self):
+        items = [
+            raw_list_item("101", "Python-разработчик", area="Новосибирск",
+                          formats=("REMOTE",), published=300),
+            raw_list_item("102", "Python-разработчик", area="Москва",
+                          formats=("REMOTE",), published=200),
+            raw_list_item("103", "Full-stack Engineer", area="Санкт-Петербург",
+                          formats=("REMOTE",), published=100),
+            raw_list_item("104", "Стажёр-разработчик", area="Москва",
+                          formats=("REMOTE",), published=400),
+            raw_list_item("105", "AI-разработчик", area="Екатеринбург",
+                          formats=("REMOTE",), published=150),
+        ]
+        old_queries = hs.DEFAULT_QUERIES
+        hs.DEFAULT_QUERIES = ["q"]
+        try:
+            res = hd.collect_search(self._site(items), set(), set(), 25)
+        finally:
+            hs.DEFAULT_QUERIES = old_queries
+        self.assertEqual(res["errors"], [])
+        self.assertEqual([v["id"] for v in res["vacancies"]],
+                         ["105", "103", "101", "102", "104"])
+
+    def test_limit_25_kept(self):
+        items = [
+            raw_list_item(str(200 + i), "Python-разработчик", area="Москва",
+                          formats=("REMOTE",), published=1000 - i)
+            for i in range(30)
+        ]
+        old_queries = hs.DEFAULT_QUERIES
+        hs.DEFAULT_QUERIES = ["q"]
+        try:
+            res = hd.collect_search(self._site(items), set(), set(), 25)
+        finally:
+            hs.DEFAULT_QUERIES = old_queries
+        self.assertEqual(len(res["vacancies"]), 25)
+
+
+class AttachAISectionTests(unittest.TestCase):
+    def test_disabled_returns_same(self):
+        with mock.patch.object(hd.hh_ai, "enabled", return_value=False):
+            self.assertEqual(hd.attach_ai_section("R", {}), "R")
+
+    def test_enabled_delegates_all_new_vacancies(self):
+        result = {"new_search": [{"id": "1"}], "new_recs": [{"id": "2"}]}
+        with mock.patch.object(hd.hh_ai, "enabled", return_value=True), \
+                mock.patch.object(hd.hh_ai, "append_to_report",
+                                  return_value="R+AI") as call:
+            out = hd.attach_ai_section("R", result)
+        self.assertEqual(out, "R+AI")
+        call.assert_called_once_with("R", [{"id": "1"}, {"id": "2"}])
+
+    def test_skip_reason_passed_to_append(self):
+        result = {"new_search": [{"id": "1"}], "new_recs": []}
+        with mock.patch.object(hd.hh_ai, "enabled", return_value=True), \
+                mock.patch.object(hd.hh_ai, "append_to_report",
+                                  return_value="R+SKIP") as call:
+            out = hd.attach_ai_section("R", result, "доступ к hh.ru ограничен")
+        self.assertEqual(out, "R+SKIP")
+        call.assert_called_once_with("R", [{"id": "1"}],
+                                     resume_skip_reason="доступ к hh.ru ограничен")
+
+    def test_resume_block_callback_forwarded(self):
+        result = {"new_search": [{"id": "1"}], "new_recs": []}
+        cb = lambda exc: None  # noqa: E731
+        with mock.patch.object(hd.hh_ai, "enabled", return_value=True), \
+                mock.patch.object(hd.hh_ai, "append_to_report",
+                                  return_value="R+AI") as call:
+            out = hd.attach_ai_section("R", result, None, cb)
+        self.assertEqual(out, "R+AI")
+        call.assert_called_once_with("R", [{"id": "1"}],
+                                     resume_block_callback=cb)
+
+    def test_unexpected_error_keeps_report_with_notice(self):
+        with mock.patch.object(hd.hh_ai, "enabled", return_value=True), \
+                mock.patch.object(hd.hh_ai, "append_to_report",
+                                  side_effect=RuntimeError("boom")), \
+                mock.patch.object(hd.hh_ai, "error_section",
+                                  return_value="## Рекомендации ИИ\n\nERR"):
+            out = hd.attach_ai_section("R", {})
+        self.assertTrue(out.startswith("R\n\n"))
+        self.assertIn("ERR", out)
+
+
+class RunTests(DailyBase):
+    def _state(self):
+        return {
+            "last_success_at": None, "last_status_sync_at": None,
+            "last_seen_message_ids": {}, "session_alert_hash": None,
+            "blocked_until": None, "block_count": 0, "block_alerted": False,
+        }
+
+    def test_run_success_delivers_report_and_updates_state(self):
+        hd.CONFIG_PATH.write_text(json.dumps({"resume_id": "abc"}), encoding="utf-8")
+        vac = make_vacancy("10")
+        neg = {
+            "ok": True, "block_error": None, "session_error": None, "errors": [],
+            "topics": [], "vacancies": {}, "chats": {}, "applied": set(),
+            "status_rows": [], "status_changes": [], "new_messages": [],
+            "new_chat_markers": {}, "chat_ok": {}, "next_history": {"topics": {}},
+        }
+        search = {"vacancies": [vac], "ids": {"10"}, "errors": [],
+                  "block_error": None, "session_error": None}
+        recs = {"vacancies": [], "ids": set(), "errors": [],
+                "block_error": None, "session_error": None}
+        with mock.patch.object(hd.hs, "session_cookie", return_value="sid=1"), \
+                mock.patch.object(hd, "collect_negotiations", return_value=neg), \
+                mock.patch.object(hd, "collect_search", return_value=search), \
+                mock.patch.object(hd, "collect_recommendations", return_value=recs), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = hd.run_locked(trigger="scheduled", dry_run=False)
+        self.assertEqual(code, 0)
+        files = list(self.to_bot.glob("msg-*.json"))
+        self.assertEqual(len(files), 1)
+        payload = json.loads(files[0].read_text(encoding="utf-8"))
+        self.assertEqual(payload["type"], "document")
+        self.assertRegex(payload["filename"], r"^hh_daily_\d{4}-\d{2}-\d{2}_\d{4}\.md$")
+        self.assertIn("https://hh.ru/vacancy/10", payload["text"])
+        self.assertTrue((self.data / "reports" / payload["filename"]).exists())
+        st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
+        self.assertEqual(st["block_count"], 0)
+        self.assertIsNotNone(st["last_success_at"])
+        self.assertEqual(json.loads(hd.SEEN_PATH.read_text(encoding="utf-8")), ["10"])
+
+    def test_run_ai_resume_block_sets_cooldown(self):
+        vac = make_vacancy("10")
+        neg = {
+            "ok": True, "block_error": None, "session_error": None, "errors": [],
+            "topics": [], "vacancies": {}, "chats": {}, "applied": set(),
+            "status_rows": [], "status_changes": [], "new_messages": [],
+            "new_chat_markers": {}, "chat_ok": {}, "next_history": {"topics": {}},
+        }
+        search = {"vacancies": [vac], "ids": {"10"}, "errors": [],
+                  "block_error": None, "session_error": None}
+        recs = {"vacancies": [], "ids": set(), "errors": [],
+                "block_error": None, "session_error": None}
+
+        def fake_append(report, vacancies, **kwargs):
+            cb = kwargs.get("resume_block_callback")
+            self.assertIsNotNone(cb)
+            cb(hd.hh_ai.hr.ResumeBlocked("доступ к hh.ru ограничен", retry_after=30))
+            return report + "\n\n## Рекомендации ИИ\n\nSKIP"
+
+        with mock.patch.object(hd.hs, "session_cookie", return_value="sid=1"), \
+                mock.patch.object(hd, "collect_negotiations", return_value=neg), \
+                mock.patch.object(hd, "collect_search", return_value=search), \
+                mock.patch.object(hd, "collect_recommendations", return_value=recs), \
+                mock.patch.object(hd.hh_ai, "enabled", return_value=True), \
+                mock.patch.object(hd.hh_ai, "append_to_report", side_effect=fake_append), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = hd.run_locked(trigger="scheduled", dry_run=False)
+        self.assertEqual(code, 0)
+        st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
+        self.assertIsNotNone(st["blocked_until"])
+        self.assertEqual(st["block_count"], 1)
+        self.assertTrue(st["block_alerted"])
+        payloads = [json.loads(p.read_text(encoding="utf-8"))
+                    for p in self.to_bot.glob("msg-*.json")]
+        self.assertTrue(any(p.get("type") == "document" and "SKIP" in p.get("text", "")
+                            for p in payloads))
+
+    def test_run_block_with_vacancies_skips_resume_and_notifies(self):
+        vac = make_vacancy("10")
+        neg = {
+            "ok": True, "block_error": None, "session_error": None, "errors": [],
+            "topics": [], "vacancies": {}, "chats": {}, "applied": set(),
+            "status_rows": [], "status_changes": [], "new_messages": [],
+            "new_chat_markers": {}, "chat_ok": {}, "next_history": {"topics": {}},
+        }
+        search = {"vacancies": [vac], "ids": {"10"}, "errors": ["x"],
+                  "block_error": hd.BlockedError("HTTP 429", retry_after="30"),
+                  "session_error": None}
+        with mock.patch.object(hd.hs, "session_cookie", return_value="sid=1"), \
+                mock.patch.object(hd, "collect_negotiations", return_value=neg), \
+                mock.patch.object(hd, "collect_search", return_value=search), \
+                mock.patch.object(hd.hh_ai, "enabled", return_value=True), \
+                mock.patch.object(hd.hh_ai, "append_to_report",
+                                  return_value="R+SKIP") as append, \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = hd.run_locked(trigger="scheduled", dry_run=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(append.call_count, 1)
+        sent_vacancies = append.call_args[0][1]
+        self.assertEqual(len(sent_vacancies), 1)
+        skip_reason = append.call_args[1].get("resume_skip_reason") or ""
+        self.assertIn("доступ к hh.ru ограничен", skip_reason)
+        files = list(self.to_bot.glob("msg-*.json"))
+        payloads = [json.loads(p.read_text(encoding="utf-8")) for p in files]
+        docs = [p for p in payloads if p.get("type") == "document"]
+        self.assertEqual(len(docs), 1)
+        self.assertIn("R+SKIP", docs[0]["text"])
+        self.assertTrue(any("ограничил доступ" in p.get("text", "")
+                            for p in payloads if p.get("type") == "text"))
+        st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
+        self.assertIsNotNone(st["blocked_until"])
+
+    def test_run_block_sets_cooldown_and_alert_once(self):
+        old_h = hd.BLOCK_BASE_HOURS
+        hd.BLOCK_BASE_HOURS = 6.0
+        try:
+            neg = {
+                "ok": False, "block_error": hd.BlockedError("HTTP 403"), "session_error": None,
+                "errors": ["Блокировка"], "applied": set(), "status_rows": None,
+                "status_changes": [], "new_messages": [], "new_chat_markers": {},
+                "chat_ok": {}, "next_history": None,
+            }
+            search = {"vacancies": [], "ids": set(), "errors": [],
+                      "block_error": None, "session_error": None}
+            with mock.patch.object(hd.hs, "session_cookie", return_value="sid=1"), \
+                    mock.patch.object(hd, "collect_negotiations", return_value=neg), \
+                    mock.patch.object(hd, "collect_search", return_value=search), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hd.run_locked(trigger="scheduled"), 0)
+            st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
+            self.assertIsNotNone(st["blocked_until"])
+            self.assertEqual(st["block_count"], 1)
+            self.assertTrue(st["block_alerted"])
+            first_msgs = list(self.to_bot.glob("msg-*.json"))
+            self.assertEqual(len(first_msgs), 1)
+            alert = json.loads(first_msgs[0].read_text(encoding="utf-8"))
+            self.assertEqual(alert["type"], "text")
+            self.assertIn("ограничил доступ", alert["text"])
+        finally:
+            hd.BLOCK_BASE_HOURS = old_h
+
+
+if __name__ == "__main__":
+    unittest.main()

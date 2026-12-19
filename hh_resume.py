@@ -254,7 +254,7 @@ def _as_number(value):
 
 
 def choose_resume_from_state(state, config_resume_id=""):
-    """Выбрать резюме с Python в названии; при нескольких — по resume_id из config.json."""
+    """Выбрать резюме: по resume_id из config.json, иначе самое свежее по обновлению."""
     items = (state or {}).get("applicantResumes") if isinstance(state, dict) else None
     if not isinstance(items, list) or not items:
         raise ResumeError(
@@ -274,17 +274,12 @@ def choose_resume_from_state(state, config_resume_id=""):
                         "id": resume_num, "title": title, "updated": updated})
     if not entries:
         raise ResumeError("В профиле HH нет доступных резюме.")
-    python_entries = [e for e in entries if "python" in e["title"].lower()]
-    if not python_entries:
-        raise ResumeError("В профиле HH нет резюме с «Python» в названии.")
-    if len(python_entries) == 1:
-        return python_entries[0]
     wanted = str(config_resume_id or "").strip()
     if wanted:
-        for entry in python_entries:
+        for entry in entries:
             if wanted in (entry["hash"], entry["id"], entry["key"]):
                 return entry
-    return max(python_entries, key=lambda e: e["updated"])
+    return max(entries, key=lambda e: e["updated"])
 
 
 def parse_resume_html(raw, names=None):

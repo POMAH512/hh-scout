@@ -136,24 +136,23 @@ def make_config(**over):
 
 
 class ResumeTests(unittest.TestCase):
-    def test_choose_python_resume(self):
+    def test_choose_resume(self):
         state = resume_state()
-        # один Python-кандидат + конфиг не нужен
-        single = {"applicantResumes": [state["applicantResumes"][0], state["applicantResumes"][1]]}
-        self.assertEqual(hr.choose_resume_from_state(single)["key"], "pyhash1")
-        # несколько Python: совпадение по hash из config.resume_id
+        # без config.resume_id берётся самое свежее резюме
+        self.assertEqual(hr.choose_resume_from_state(state)["key"], "pyhash2")
+        # совпадение по hash/id из config.resume_id — независимо от названия резюме
         self.assertEqual(hr.choose_resume_from_state(state, "pyhash1")["key"], "pyhash1")
-        # несколько Python: config указывает на не-Python или пуст -> самый свежий Python
-        self.assertEqual(hr.choose_resume_from_state(state, "oldhash")["key"], "pyhash2")
+        self.assertEqual(hr.choose_resume_from_state(state, "oldhash")["key"], "oldhash")
+        self.assertEqual(hr.choose_resume_from_state(state, "11")["key"], "oldhash")
         self.assertEqual(hr.choose_resume_from_state(state, "")["key"], "pyhash2")
-        # нет Python-резюме -> ошибка
-        no_py = {"applicantResumes": [state["applicantResumes"][0]]}
+        # неизвестный resume_id — fallback на самое свежее
+        self.assertEqual(hr.choose_resume_from_state(state, "missing")["key"], "pyhash2")
+        # одно резюме с любым названием (не только «Python») выбирается без ошибки
+        single = {"applicantResumes": [state["applicantResumes"][0]]}
+        self.assertEqual(hr.choose_resume_from_state(single)["key"], "oldhash")
+        # нет резюме -> ошибка
         with self.assertRaises(hr.ResumeError):
-            hr.choose_resume_from_state(no_py)
-        gated = {"applicantResumes": [{"title": [{"string": "Инженер"}],
-                                       "_attributes": {"hash": "h1", "id": "1"}}]}
-        with self.assertRaises(hr.ResumeError):
-            hr.choose_resume_from_state(gated)
+            hr.choose_resume_from_state({"applicantResumes": []})
 
     def test_parse_resume_html_and_sanitizer(self):
         profile = hr.parse_resume_html(RESUME_HTML)

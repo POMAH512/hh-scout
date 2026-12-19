@@ -1,4 +1,4 @@
-name: tests
+name: тесты
 
 on:
   push:
@@ -21,12 +21,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: Compile
+      - name: Проверка синтаксиса
         run: >
           python -m py_compile
           hh_config.py hh_storage.py hh_mailbox.py hh_filters.py
           hh_scout.py hh_ai.py hh_resume.py hh_daily.py
-      - name: Unit tests
+      - name: Модульные тесты
         run: >
           python -m unittest
           test_hh_scout.py test_hh_modules.py test_hh_daily.py test_hh_ai.py

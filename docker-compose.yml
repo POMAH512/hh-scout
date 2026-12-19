@@ -44,7 +44,7 @@ services:
       # скопируйте candidate_preferences.example.md -> candidate_preferences.md
       # и задайте HH_PREFERENCES_FILE=./candidate_preferences.md в .env.
       - ${HH_PREFERENCES_FILE:-./candidate_preferences.example.md}:/app/candidate_preferences.md:ro
-      # Файловый mailbox: можно указать свои хостовые каталоги в .env.
+      # Файловый почтовый ящик: можно указать свои каталоги на узле в .env.
       - ${HH_MAILBOX_TO_BOT_HOST:-./mailbox/to_bot}:/mailbox/to_bot
       - ${HH_MAILBOX_TO_HH_HOST:-./mailbox/to_hh}:/mailbox/to_hh
     logging:

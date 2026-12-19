@@ -478,7 +478,7 @@ class CumulativeSummaryTests(DailyBase):
         self.assertEqual(len(p), 1)
         self.assertEqual(p[0]["type"], "document")
         self.assertIn("https://hh.ru/vacancy/10", p[0]["text"])
-        self.assertIn("/hh", p[0]["caption"])
+        self.assertIn("закрываю окно (/hh)", p[0]["caption"])
         st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
         self.assertEqual(st["summary"]["chunks"], [])
 

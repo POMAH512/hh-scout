@@ -812,6 +812,8 @@ def make_digest_caption(result, started, partial, trigger, digest,
         f"вакансий {totals['new_search'] + totals['new_recs']}")
     if trigger == "manual":
         parts.append("закрываю окно (/hh)")
+    elif reminder:
+        parts.append("напиши /hh, чтобы закрыть сводку")
     dropped_runs = int(((digest.get("summary") or {}).get("dropped") or {}).get("runs") or 0)
     if dropped_runs:
         parts.append(f"⚠️ убрано старых прогонов по лимиту: {dropped_runs}")
@@ -1094,6 +1096,9 @@ def run_locked(trigger="scheduled", dry_run=False):
         if single_chunk:
             if content and report_path is not None and chunk_name == report_path.name:
                 caption = make_caption(result, started, partial)
+            elif trigger == "manual":
+                caption = make_digest_caption(
+                    result, started, partial, trigger, digest, reminder=True)
             else:
                 caption = make_reminder_caption(digest, started)
             deliveries.append(document_payload(chunk_name, chunk_text, caption))

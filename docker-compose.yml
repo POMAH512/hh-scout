@@ -17,6 +17,7 @@ services:
       HH_SEARCH_LIMIT: "${HH_SEARCH_LIMIT:-25}"
       HH_RECOMMEND_LIMIT: "${HH_RECOMMEND_LIMIT:-50}"
       HH_RECOMMEND_PAGES: "${HH_RECOMMEND_PAGES:-1}"
+      HH_SUMMARY_MAX_MB: "${HH_SUMMARY_MAX_MB:-20}"
       # ИИ-анализ отчёта (отключение: HH_AI_ENABLED=false)
       HH_AI_ENABLED: "${HH_AI_ENABLED:-false}"
       HH_AI_PROVIDER: "${HH_AI_PROVIDER:-opencode-go}"

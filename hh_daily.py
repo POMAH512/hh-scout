@@ -26,6 +26,7 @@ import hh_config
 import hh_mailbox
 import hh_scout as hs
 import hh_storage
+import hh_summary
 
 log = logging.getLogger("hh_daily")
 
@@ -54,6 +55,8 @@ RETRY_FACTOR = CFG.retry_factor
 RETRY_MAX = CFG.retry_max
 BLOCK_BASE_HOURS = CFG.block_base_hours
 BLOCK_MAX_HOURS = CFG.block_max_hours
+SUMMARY_MAX_MB = CFG.summary_max_mb
+SUMMARY_MAX_BYTES = max(1, int(SUMMARY_MAX_MB * 1024 * 1024))
 
 TZ = hh_config.TZ
 now_local = hh_config.now_local
@@ -781,6 +784,42 @@ def make_caption(result, started, partial):
     return ", ".join(parts)[:1024]
 
 
+def make_reminder_caption(digest, started):
+    parts = [f"HH Scout: напоминание {started:%Y-%m-%d %H:%M}",
+             "новых данных нет"]
+    if digest:
+        parts.append(f"прогонов в сводке {digest['totals']['chunks']}")
+    parts.append("напиши /hh, чтобы закрыть сводку")
+    return ", ".join(parts)[:1024]
+
+
+def make_digest_caption(result, started, partial, trigger, digest,
+                        reminder=False):
+    nsearch = len(result.get("new_search") or [])
+    nrec = len(result.get("new_recs") or [])
+    parts = [f"HH Scout — сводка {started:%Y-%m-%d %H:%M}"]
+    if reminder:
+        parts.append("новых данных нет")
+    else:
+        parts.append(f"вакансий +{nsearch + nrec} (поиск {nsearch}, рек {nrec})")
+        if result.get("status_changes"):
+            parts.append(f"изменений статусов {len(result['status_changes'])}")
+        if result.get("new_messages"):
+            parts.append(f"сообщений {len(result['new_messages'])}")
+    totals = digest["totals"]
+    parts.append(
+        f"в сводке прогонов {totals['chunks']}, "
+        f"вакансий {totals['new_search'] + totals['new_recs']}")
+    if trigger == "manual":
+        parts.append("закрываю окно (/hh)")
+    dropped_runs = int(((digest.get("summary") or {}).get("dropped") or {}).get("runs") or 0)
+    if dropped_runs:
+        parts.append(f"⚠️ убрано старых прогонов по лимиту: {dropped_runs}")
+    if partial:
+        parts.append("⚠️ частичный прогон")
+    return ", ".join(parts)[:1024]
+
+
 def unique_report_path(started):
     base = started.strftime("hh_daily_%Y-%m-%d_%H%M")
     path = REPORTS_DIR / f"{base}.md"
@@ -805,6 +844,7 @@ def run_locked(trigger="scheduled", dry_run=False):
             return 1
         cleanup_orphan_temps()
     state = load_daily_state()
+    state["summary"] = hh_summary.normalize_summary(state.get("summary"))
     seen = load_seen()
     history = load_history()
 
@@ -1021,16 +1061,64 @@ def run_locked(trigger="scheduled", dry_run=False):
     if dry_run:
         return 0
 
+    # --- накопительная сводка до /hh ---
+    summary_work = hh_summary.normalize_summary(next_state.get("summary"))
+    if content and report_path is not None:
+        summary_work = hh_summary.add_chunk(
+            summary_work, report_path, at=started.strftime("%Y-%m-%d %H:%M"),
+            new_search=len(result["new_search"]),
+            new_recs=len(result["new_recs"]),
+            status_changes=len(result["status_changes"]),
+            new_messages=len(result["new_messages"]))
+    digest = None
+    if summary_work.get("chunks"):
+        digest = hh_summary.render_digest(
+            summary_work, REPORTS_DIR, max_bytes=SUMMARY_MAX_BYTES,
+            now_text=started.strftime("%Y-%m-%d %H:%M"))
+        summary_work = digest["summary"]
+
     deliveries = list(alerts)
-    if content:
-        caption = make_caption(result, started, partial)
-        deliveries.append(document_payload(report_path.name, report_text, caption))
+    sent_digest = False
+    if digest is not None and digest["chunks"]:
+        single_chunk = (len(digest["chunks"]) == 1
+                        and not digest["summary"]["dropped"]["runs"]
+                        and not digest["truncated"]
+                        and not digest["missing"])
+        chunk_text = ""
+        if single_chunk:
+            chunk_name = digest["chunks"][0]["file"]
+            try:
+                chunk_text = (REPORTS_DIR / chunk_name).read_text(encoding="utf-8")
+            except OSError:
+                single_chunk = False
+        if single_chunk:
+            if content and report_path is not None and chunk_name == report_path.name:
+                caption = make_caption(result, started, partial)
+            else:
+                caption = make_reminder_caption(digest, started)
+            deliveries.append(document_payload(chunk_name, chunk_text, caption))
+        else:
+            caption = make_digest_caption(
+                result, started, partial, trigger, digest, reminder=not content)
+            digest_name = f"hh_summary_{started:%Y-%m-%d_%H%M}.md"
+            deliveries.append(document_payload(digest_name, digest["text"], caption))
+        sent_digest = True
     elif trigger == "manual":
         note = (f"HH Scout: запуск выполнен ({started:%Y-%m-%d %H:%M}) — "
                 "новых вакансий и изменений нет.")
         if result["errors"]:
             note += " Ошибки: " + "; ".join(result["errors"][:3])
         deliveries.append(text_payload(note))
+
+    if trigger == "manual" and digest is not None:
+        # /hh закрывает окно после успешной доставки: снимок состояния очищает накопитель
+        next_state["summary"] = hh_summary.empty_summary()
+    else:
+        next_state["summary"] = summary_work
+    if sent_digest:
+        log.info("сводка: прогонов %d, выброшено по лимиту %d, размер %d байт",
+                 digest["totals"]["chunks"], digest["dropped_total"],
+                 len(digest["text"].encode("utf-8")))
 
     snapshot = make_snapshot(next_state, next_seen, next_history)
     if deliveries:

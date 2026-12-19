@@ -106,6 +106,7 @@ class DailyConfig:
     retry_max: float = 60.0
     block_base_hours: float = 6.0
     block_max_hours: float = 48.0
+    summary_max_mb: float = 20.0
 
     @classmethod
     def from_env(cls, env=None) -> "DailyConfig":
@@ -123,6 +124,7 @@ class DailyConfig:
             retry_max=_env_float(source, "HH_RETRY_MAX", 60.0),
             block_base_hours=_env_float(source, "HH_BLOCK_BASE_HOURS", 6.0),
             block_max_hours=_env_float(source, "HH_BLOCK_MAX_HOURS", 48.0),
+            summary_max_mb=max(0.001, _env_float(source, "HH_SUMMARY_MAX_MB", 20.0)),
         )
 
 

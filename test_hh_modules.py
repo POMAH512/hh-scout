@@ -40,6 +40,7 @@ class ConfigTests(unittest.TestCase):
             "HH_CHAT_ID": "42", "HH_SCHEDULE": "10:00,18:00",
             "HH_SEARCH_LIMIT": "5", "HH_RECOMMEND_LIMIT": "7",
             "HH_RETRY_ATTEMPTS": "2", "HH_BLOCK_BASE_HOURS": "1.5",
+            "HH_SUMMARY_MAX_MB": "12.5",
         })
         self.assertEqual(cfg.chat_id, 42)
         self.assertEqual(cfg.schedule_raw, "10:00,18:00")
@@ -47,6 +48,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.rec_limit, 7)
         self.assertEqual(cfg.retry_attempts, 2)
         self.assertEqual(cfg.block_base_hours, 1.5)
+        self.assertEqual(cfg.summary_max_mb, 12.5)
 
     def test_daily_config_bad_value(self):
         with self.assertRaises(ValueError):

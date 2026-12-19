@@ -24,9 +24,9 @@ jobs:
       - name: Проверка синтаксиса
         run: >
           python -m py_compile
-          hh_config.py hh_storage.py hh_mailbox.py hh_filters.py
+          hh_config.py hh_storage.py hh_mailbox.py hh_filters.py hh_summary.py
           hh_scout.py hh_ai.py hh_resume.py hh_daily.py
       - name: Модульные тесты
         run: >
           python -m unittest
-          test_hh_scout.py test_hh_modules.py test_hh_daily.py test_hh_ai.py
+          test_hh_scout.py test_hh_modules.py test_hh_summary.py test_hh_daily.py test_hh_ai.py

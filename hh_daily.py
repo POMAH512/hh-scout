@@ -300,7 +300,7 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
         "topics": [], "vacancies": {}, "chats": {}, "applied": set(),
         "status_rows": [], "status_changes": [], "new_messages": [],
         "new_chat_markers": {}, "chat_ok": {}, "next_history": None,
-        "archived_vacancies": {}, "newly_archived": [],
+        "archived_vacancies": {}, "newly_archived": [], "restored_archived": [],
     }
     try:
         raw = site.fetch("https://hh.ru/applicant/negotiations", cookie=cookie)
@@ -395,41 +395,48 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
                 archived_now[key] = str(value or "")
     archive_time = now_naive_dt.strftime("%Y-%m-%d %H:%M")
     newly_archived = []
+    restored_archived = []
     check_vids = []
     for topic in topics:
         vid = str(topic.get("vacancyId") or "")
         if vid.isdigit() and vid not in check_vids:
             check_vids.append(vid)
-    for vid in check_vids:
-        if vid in archived_now:
-            continue
-        try:
-            flag = hs.vacancy_archived(site, vid, cookie=cookie)
-        except BlockedError as exc:
-            out["block_error"] = exc
-            out["errors"].append(f"Проверка архива {vid}: {exc}")
-            break
-        except SessionError as exc:
-            out["session_error"] = out["session_error"] or str(exc)
-            out["errors"].append(f"Проверка архива {vid}: {exc}")
-            break
-        except hs.APIError as exc:
-            out["errors"].append(f"Проверка архива {vid}: {exc}")
-            break
-        except Exception as exc:  # noqa: BLE001 — проверка архива не должна ломать отчёт
-            msg = str(exc)
-            if _is_block_text(msg):
-                out["block_error"] = BlockedError(msg)
-            out["errors"].append(f"Проверка архива {vid}: {msg}")
-            break
-        if flag is True:
-            archived_now[vid] = archive_time
-            newly_archived.append(vid)
-            log.info("архив: вакансия %s в архиве", vid)
-        elif flag is None:
-            out["errors"].append(f"Проверка архива {vid}: статус не определён")
+    if out.get("block_error") is None and not out.get("session_error"):
+        for vid in check_vids:
+            try:
+                flag = hs.vacancy_archived(site, vid, cookie=cookie)
+            except BlockedError as exc:
+                out["block_error"] = exc
+                out["errors"].append(f"Проверка архива {vid}: {exc}")
+                break
+            except SessionError as exc:
+                out["session_error"] = out["session_error"] or str(exc)
+                out["errors"].append(f"Проверка архива {vid}: {exc}")
+                break
+            except hs.APIError as exc:
+                out["errors"].append(f"Проверка архива {vid}: {exc}")
+                break
+            except Exception as exc:  # noqa: BLE001 — проверка архива не должна ломать отчёт
+                msg = str(exc)
+                if _is_block_text(msg):
+                    out["block_error"] = BlockedError(msg)
+                out["errors"].append(f"Проверка архива {vid}: {msg}")
+                break
+            if flag is True:
+                if vid not in archived_now:
+                    archived_now[vid] = archive_time
+                    newly_archived.append(vid)
+                    log.info("архив: вакансия %s в архиве", vid)
+            elif flag is False:
+                if vid in archived_now:
+                    archived_now.pop(vid, None)
+                    restored_archived.append(vid)
+                    log.info("архив: вакансия %s больше не в архиве", vid)
+            elif flag is None:
+                out["errors"].append(f"Проверка архива {vid}: статус не определён")
     out["archived_vacancies"] = archived_now
     out["newly_archived"] = newly_archived
+    out["restored_archived"] = restored_archived
     prev_markers = prev_state.get("last_seen_message_ids") or {}
     for topic in topics:
         vid = str(topic.get("vacancyId") or "")
@@ -460,11 +467,17 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
             last_reply = "⚠️ чат не проверен"
         else:
             last_reply = "—"
+        hh_status = hs.negotiation_state(topic)
+        archived = vid in archived_now
+        has_reply = last_other is not None
         out["status_rows"].append({
             "vid": vid, "title": title, "company": company, "vacancy": vacancy,
             "topic": topic,
-            "status": hs.negotiation_display_status(topic, vid in archived_now),
-            "archived": vid in archived_now,
+            "status": hh_status,
+            "status_label": hs.negotiation_display_status(
+                topic, archived, has_reply=has_reply),
+            "archived": archived,
+            "has_reply": has_reply,
             "last_reply": last_reply,
         })
         if isinstance(chat, dict):
@@ -732,20 +745,24 @@ def build_report(result, started, trigger, partial, errors, session_error,
         lines.append("Откликов нет.")
         lines.append("")
     else:
-        lines.append("| № | Вакансия | Компания | Зарплата | Формат | Отклик | Статус | Последний ответ |")
-        lines.append("|---|---|---|---|---|---|---|---|")
+        lines.append("| № | Вакансия | Компания | Зарплата | Формат | Отклик | Статус | Архив | Последний ответ |")
+        lines.append("|---|---|---|---|---|---|---|---|---|")
         for idx, row in enumerate(status_rows, 1):
             vacancy = row.get("vacancy") or {}
             topic = row.get("topic") or {}
             vid = row.get("vid") or ""
             link = f"[{_md_cell(row.get('title'))}](https://hh.ru/vacancy/{vid})"
             reply = _md_cell(row.get("last_reply") or "—")
+            status_label = row.get("status_label")
+            if status_label is None:
+                status_label = row.get("status") or ""
+            archive_mark = "архив" if row.get("archived") else "—"
             lines.append(
                 f"| {idx} | {link} | {_md_cell(row.get('company'))} | "
                 f"{_md_cell(hs.negotiation_salary(vacancy))} | "
                 f"{_md_cell(hs.negotiation_formats(vacancy))} | "
                 f"{hs.fmt_dt(topic.get('creationTime'))} | "
-                f"{_md_cell(row.get('status'))} | {reply} |")
+                f"{_md_cell(status_label)} | {archive_mark} | {reply} |")
         lines.append("")
     lines.append("## Изменения статусов за сутки")
     lines.append("")

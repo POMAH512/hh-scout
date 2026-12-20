@@ -554,9 +554,11 @@ class ArchiveCheckTests(DailyBase):
         self.assertEqual(out["errors"], [])
         self.assertEqual(calls, ["10", "20"])
         rows = {r["vid"]: r for r in out["status_rows"]}
-        self.assertEqual(rows["10"]["status"], "Архив без ответа")
+        self.assertEqual(rows["10"]["status"], "В рассмотрении (ждём ответа)")
+        self.assertEqual(rows["10"]["status_label"], "Архив без ответа")
         self.assertTrue(rows["10"]["archived"])
         self.assertEqual(rows["20"]["status"], "Отказ работодателя")
+        self.assertEqual(rows["20"]["status_label"], "Отказ работодателя")
         self.assertFalse(rows["20"]["archived"])
         self.assertEqual(out["newly_archived"], ["10"])
         self.assertEqual(out["archived_vacancies"],
@@ -568,7 +570,7 @@ class ArchiveCheckTests(DailyBase):
         codes = [e["code"] for e in out["next_history"]["topics"]["1"]["events"]]
         self.assertEqual(codes, ["RESPONSE", "ARCHIVED"])
 
-        # второй прогон: известный архив не перепроверяется и событие не дублируется
+        # второй прогон: вакансию 10 восстановили (archived=False) — признак снимается
         hd.HISTORY_PATH.write_text(json.dumps(out["next_history"], ensure_ascii=False),
                                    encoding="utf-8")
         calls2 = []
@@ -583,14 +585,111 @@ class ArchiveCheckTests(DailyBase):
         with mock.patch.object(hd.hs, "vacancy_archived", side_effect=fake_archived2):
             out2 = hd.collect_negotiations(FakeSite(), "sid=1", prev_state2,
                                            datetime(2026, 12, 20, 10, 0))
-        self.assertEqual(calls2, ["20"])
+        self.assertEqual(calls2, ["10", "20"])
         self.assertEqual(out2["newly_archived"], [])
+        self.assertEqual(out2["restored_archived"], ["10"])
+        self.assertEqual(out2["archived_vacancies"], {})
         rows2 = {r["vid"]: r for r in out2["status_rows"]}
-        self.assertEqual(rows2["10"]["status"], "Архив без ответа")
+        self.assertEqual(rows2["10"]["status"], "В рассмотрении (ждём ответа)")
+        self.assertEqual(rows2["10"]["status_label"], "В рассмотрении (ждём ответа)")
+        self.assertFalse(rows2["10"]["archived"])
         self.assertEqual([c for c in out2["status_changes"]
                           if c["code"] == "ARCHIVED"], [])
         codes2 = [e["code"] for e in out2["next_history"]["topics"]["1"]["events"]]
         self.assertEqual(codes2, ["RESPONSE", "ARCHIVED"])
+
+    def test_archived_vacancy_with_employer_reply_not_without_reply(self):
+        state_data = {"applicantNegotiations": {"topicList": [
+            {"id": 1, "vacancyId": 10, "chatId": 100,
+             "creationTime": "2026-12-19T10:00:00+03:00",
+             "lastState": "RESPONSE", "discardReason": None,
+             "lastModified": "2026-12-19T10:00:00+03:00"},
+        ]}, "vacanciesShort": {"vacanciesList": [
+            {"vacancyId": 10, "name": "Python-разработчик",
+             "company": {"name": "ООО Пример"}},
+        ]}}
+
+        class ChatFakeSite:
+            def fetch(self, url, cookie=None):
+                return "RAW"
+
+            def state(self, raw):
+                return state_data
+
+        chat_data = {"chat": {"currentParticipantId": "1", "messages": {"items": [
+            {"id": 1, "participantId": "1",
+             "creationTime": "2026-12-19T10:00:00+03:00", "text": "Мой отклик"},
+            {"id": 2, "participantId": "2",
+             "participantDisplay": {"name": "Работодатель"},
+             "creationTime": "2026-12-20T12:00:00+03:00", "text": "Здравствуйте!"},
+        ], "hasMore": False}}}
+        prev_state = {"last_seen_message_ids": {},
+                      "last_status_sync_at": "2026-12-20 12:30:00",
+                      "archived_vacancies": {"10": "2026-12-19 21:00"}}
+        with mock.patch.object(hd.hs, "vacancy_archived", return_value=True), \
+                mock.patch.object(hd.hs, "fetch_chat_data", return_value=chat_data):
+            out = hd.collect_negotiations(ChatFakeSite(), "sid=1", prev_state,
+                                          datetime(2026, 12, 20, 13, 0))
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["newly_archived"], [])
+        self.assertEqual(out["archived_vacancies"],
+                         {"10": "2026-12-19 21:00"})
+        row = out["status_rows"][0]
+        self.assertTrue(row["archived"])
+        self.assertEqual(row["status"], "В рассмотрении (ждём ответа)")
+        self.assertEqual(row["status_label"], "В рассмотрении (ждём ответа)")
+        self.assertNotEqual(row["status_label"], "Архив без ответа")
+        self.assertTrue(any(m["vid"] == "10" for m in out["new_messages"]))
+
+    def test_archive_checks_skipped_after_chat_block(self):
+        state_data = {"applicantNegotiations": {"topicList": [
+            {"id": 1, "vacancyId": 10, "chatId": 100,
+             "creationTime": "2026-12-19T10:00:00+03:00",
+             "lastState": "RESPONSE", "discardReason": None,
+             "lastModified": "2026-12-19T10:00:00+03:00"},
+        ]}, "vacanciesShort": {"vacanciesList": [
+            {"vacancyId": 10, "name": "Python-разработчик",
+             "company": {"name": "ООО Пример"}},
+        ]}}
+
+        class BlockedSite:
+            def fetch(self, url, cookie=None):
+                return "RAW"
+
+            def state(self, raw):
+                return state_data
+
+        prev_state = {"last_seen_message_ids": {},
+                      "last_status_sync_at": "2026-12-20 12:30:00",
+                      "archived_vacancies": {}}
+        with mock.patch.object(hd.hs, "fetch_chat_data",
+                               side_effect=hd.BlockedError("HTTP 403")), \
+                mock.patch.object(hd.hs, "vacancy_archived") as arch:
+            out = hd.collect_negotiations(BlockedSite(), "sid=1", prev_state,
+                                          datetime(2026, 12, 20, 13, 0))
+        self.assertFalse(arch.called)
+        self.assertIsNotNone(out["block_error"])
+        self.assertTrue(out["ok"])
+
+    def test_build_report_archive_column_keeps_refusal(self):
+        result = {"new_search": [], "new_recs": [],
+                  "status_changes": [], "new_messages": []}
+        rows = [
+            {"vid": "10", "title": "V1", "company": "C1", "vacancy": {},
+             "topic": {}, "status": "В рассмотрении (ждём ответа)",
+             "status_label": "Архив без ответа", "archived": True,
+             "has_reply": False, "last_reply": "ответа пока нет"},
+            {"vid": "20", "title": "V2", "company": "C2", "vacancy": {},
+             "topic": {}, "status": "Отказ работодателя",
+             "status_label": "Отказ работодателя", "archived": True,
+             "has_reply": True, "last_reply": "—"},
+        ]
+        md = hd.build_report(
+            result, datetime(2026, 12, 20, 9, 0), "scheduled", False, [],
+            None, None, rows, [], [], {}, len(rows), True)
+        self.assertIn("| № | Вакансия | Компания | Зарплата | Формат | Отклик | Статус | Архив | Последний ответ |", md)
+        self.assertIn("| Архив без ответа | архив |", md)
+        self.assertIn("| Отказ работодателя | архив |", md)
 
 
 if __name__ == "__main__":

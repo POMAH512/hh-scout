@@ -30,7 +30,7 @@ class DailyBase(unittest.TestCase):
         self.to_hh.mkdir()
         self.saved = {}
         names = [
-            "DATA_DIR", "REPORTS_DIR", "DAILY_STATE", "PENDING", "LOCK_PATH",
+            "DATA_DIR", "REPORTS_DIR", "SUMMARY_DIR", "DAILY_STATE", "PENDING", "LOCK_PATH",
             "SEEN_PATH", "HISTORY_PATH", "CONFIG_PATH", "COOKIE_PATH",
             "TO_BOT", "TO_HH", "CHAT_ID", "SEARCH_LIMIT", "REC_LIMIT",
             "RETRY_ATTEMPTS", "RETRY_BASE", "RETRY_FACTOR", "RETRY_MAX",
@@ -40,6 +40,7 @@ class DailyBase(unittest.TestCase):
             self.saved[name] = getattr(hd, name)
         hd.DATA_DIR = self.data
         hd.REPORTS_DIR = self.data / "reports"
+        hd.SUMMARY_DIR = self.data / "summary_parts"
         hd.DAILY_STATE = self.data / "daily_state.json"
         hd.PENDING = self.data / "pending_delivery.json"
         hd.LOCK_PATH = self.data / "run.lock"
@@ -49,7 +50,7 @@ class DailyBase(unittest.TestCase):
         hd.COOKIE_PATH = self.data / "session_cookie.txt"
         hd.TO_BOT = self.to_bot
         hd.TO_HH = self.to_hh
-        hd.CHAT_ID = 123456789
+        hd.CHAT_ID = 520238354
         self._old_hs_paths = (hs.SEEN, hs.HISTORY, hs.CONFIG, hs.DATA)
         hs.SEEN = hd.SEEN_PATH
         hs.HISTORY = hd.HISTORY_PATH
@@ -272,12 +273,14 @@ class RunTests(DailyBase):
         self.assertEqual(len(files), 1)
         payload = json.loads(files[0].read_text(encoding="utf-8"))
         self.assertEqual(payload["type"], "document")
-        self.assertRegex(payload["filename"], r"^hh_daily_\d{4}-\d{2}-\d{2}_\d{4}\.md$")
+        self.assertRegex(payload["filename"], r"^hh_summary_\d{4}-\d{2}-\d{2}_\d{4}\.md$")
         self.assertIn("https://hh.ru/vacancy/10", payload["text"])
-        self.assertTrue((self.data / "reports" / payload["filename"]).exists())
+        reports = list((self.data / "reports").glob("hh_daily_*.md"))
+        self.assertEqual(len(reports), 1)
         st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
         self.assertEqual(st["block_count"], 0)
         self.assertIsNotNone(st["last_success_at"])
+        self.assertEqual(len(st["summary"]["parts"]), 1)
         self.assertEqual(json.loads(hd.SEEN_PATH.read_text(encoding="utf-8")), ["10"])
 
     def test_run_ai_resume_block_sets_cooldown(self):
@@ -293,18 +296,22 @@ class RunTests(DailyBase):
         recs = {"vacancies": [], "ids": set(), "errors": [],
                 "block_error": None, "session_error": None}
 
-        def fake_append(report, vacancies, **kwargs):
+        def fake_analyze(vacancies, **kwargs):
             cb = kwargs.get("resume_block_callback")
             self.assertIsNotNone(cb)
             cb(hd.hh_ai.hr.ResumeBlocked("доступ к hh.ru ограничен", retry_after=30))
-            return report + "\n\n## Рекомендации ИИ\n\nSKIP"
+            return {"enabled": True, "provider": "p", "model": "m",
+                    "status": "skipped", "reason": "SKIP: доступ к hh.ru ограничен",
+                    "total": len(vacancies), "analyzed": 0,
+                    "recommendations": [], "notes": [], "diagnostics": [],
+                    "errors": []}
 
         with mock.patch.object(hd.hs, "session_cookie", return_value="sid=1"), \
                 mock.patch.object(hd, "collect_negotiations", return_value=neg), \
                 mock.patch.object(hd, "collect_search", return_value=search), \
                 mock.patch.object(hd, "collect_recommendations", return_value=recs), \
                 mock.patch.object(hd.hh_ai, "enabled", return_value=True), \
-                mock.patch.object(hd.hh_ai, "append_to_report", side_effect=fake_append), \
+                mock.patch.object(hd.hh_ai, "analyze_report_part", side_effect=fake_analyze), \
                 contextlib.redirect_stdout(io.StringIO()):
             code = hd.run_locked(trigger="scheduled", dry_run=False)
         self.assertEqual(code, 0)
@@ -328,19 +335,29 @@ class RunTests(DailyBase):
         search = {"vacancies": [vac], "ids": {"10"}, "errors": ["x"],
                   "block_error": hd.BlockedError("HTTP 429", retry_after="30"),
                   "session_error": None}
+        analyze_calls = []
+
+        def fake_analyze(vacancies, **kwargs):
+            analyze_calls.append((list(vacancies or []), dict(kwargs)))
+            return {"enabled": True, "provider": "p", "model": "m",
+                    "status": "skipped", "reason": "R+SKIP",
+                    "total": len(vacancies), "analyzed": 0,
+                    "recommendations": [], "notes": [], "diagnostics": [],
+                    "errors": []}
+
         with mock.patch.object(hd.hs, "session_cookie", return_value="sid=1"), \
                 mock.patch.object(hd, "collect_negotiations", return_value=neg), \
                 mock.patch.object(hd, "collect_search", return_value=search), \
                 mock.patch.object(hd.hh_ai, "enabled", return_value=True), \
-                mock.patch.object(hd.hh_ai, "append_to_report",
-                                  return_value="R+SKIP") as append, \
+                mock.patch.object(hd.hh_ai, "analyze_report_part",
+                                  side_effect=fake_analyze), \
                 contextlib.redirect_stdout(io.StringIO()):
             code = hd.run_locked(trigger="scheduled", dry_run=False)
         self.assertEqual(code, 0)
-        self.assertEqual(append.call_count, 1)
-        sent_vacancies = append.call_args[0][1]
+        self.assertEqual(len(analyze_calls), 1)
+        sent_vacancies, kwargs = analyze_calls[0]
         self.assertEqual(len(sent_vacancies), 1)
-        skip_reason = append.call_args[1].get("resume_skip_reason") or ""
+        skip_reason = kwargs.get("resume_skip_reason") or ""
         self.assertIn("доступ к hh.ru ограничен", skip_reason)
         files = list(self.to_bot.glob("msg-*.json"))
         payloads = [json.loads(p.read_text(encoding="utf-8")) for p in files]
@@ -400,9 +417,9 @@ class CumulativeSummaryTests(DailyBase):
         return {"vacancies": vacancies, "ids": {str(v) for v in vids},
                 "errors": [], "block_error": None, "session_error": None}
 
-    def _run(self, trigger="scheduled", vids=()):
+    def _run(self, trigger="scheduled", vids=(), neg=None):
         before = set(self.to_bot.glob("msg-*.json"))
-        neg = self._neg_empty()
+        neg = neg if neg is not None else self._neg_empty()
         search = self._search(*vids)
         recs = {"vacancies": [], "ids": set(), "errors": [],
                 "block_error": None, "session_error": None}
@@ -419,50 +436,132 @@ class CumulativeSummaryTests(DailyBase):
     def test_scheduled_accumulates_until_manual_reset(self):
         p1 = self._run("scheduled", ("10",))
         self.assertEqual(len(p1), 1)
-        self.assertRegex(p1[0]["filename"], r"^hh_daily_.*\.md$")
+        self.assertRegex(p1[0]["filename"], r"^hh_summary_.*\.md$")
+        self.assertIn("# HH Scout — накопленная сводка", p1[0]["text"])
         self.assertIn("https://hh.ru/vacancy/10", p1[0]["text"])
+        self.assertEqual(p1[0]["text"].count("## Новые вакансии"), 1)
         st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
-        self.assertEqual(len(st["summary"]["chunks"]), 1)
+        self.assertEqual(len(st["summary"]["parts"]), 1)
+        self.assertTrue(st["summary"]["parts"][0]["file"].startswith("hh_part_"))
+        self.assertTrue((hd.SUMMARY_DIR / st["summary"]["parts"][0]["file"]).exists())
+        self.assertEqual(len(list((self.data / "reports").glob("hh_daily_*.md"))), 1)
 
         p2 = self._run("scheduled", ("20",))
         self.assertEqual(len(p2), 1)
         self.assertRegex(p2[0]["filename"], r"^hh_summary_.*\.md$")
+        self.assertEqual(p2[0]["text"].count("# HH Scout — накопленная сводка"), 1)
+        self.assertEqual(p2[0]["text"].count("## Новые вакансии"), 1)
+        self.assertEqual(p2[0]["text"].count("## Текущие статусы откликов"), 1)
         self.assertIn("https://hh.ru/vacancy/10", p2[0]["text"])
         self.assertIn("https://hh.ru/vacancy/20", p2[0]["text"])
         st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
-        self.assertEqual(len(st["summary"]["chunks"]), 2)
+        self.assertEqual(len(st["summary"]["parts"]), 2)
 
-        # без новых данных плановый прогон присылает накопленное как напоминание
+        # без новых данных плановый прогон присылает общий документ как напоминание
         p3 = self._run("scheduled", ())
         self.assertEqual(len(p3), 1)
         self.assertEqual(p3[0]["type"], "document")
         self.assertIn("новых данных нет", p3[0]["caption"])
         self.assertIn("https://hh.ru/vacancy/10", p3[0]["text"])
         self.assertIn("https://hh.ru/vacancy/20", p3[0]["text"])
+        self.assertEqual(p3[0]["text"].count("## Новые вакансии"), 1)
         st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
-        self.assertEqual(len(st["summary"]["chunks"]), 2)
+        self.assertEqual(len(st["summary"]["parts"]), 2)
 
         # /hh присылает всё накопленное + свежее и после доставки закрывает окно
         p4 = self._run("manual", ("30",))
         self.assertEqual(len(p4), 1)
         for vid in ("10", "20", "30"):
             self.assertIn(f"https://hh.ru/vacancy/{vid}", p4[0]["text"])
-        self.assertIn("/hh", p4[0]["caption"])
+        self.assertIn("закрываю окно (/hh)", p4[0]["caption"])
+        self.assertEqual(p4[0]["text"].count("## Новые вакансии"), 1)
         st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
-        self.assertEqual(st["summary"]["chunks"], [])
+        self.assertEqual(st["summary"]["parts"], [])
         self.assertIsNone(st["summary"]["opened_at"])
 
         # следующий плановый прогон начинает окно заново
         p5 = self._run("scheduled", ("40",))
         self.assertEqual(len(p5), 1)
-        self.assertRegex(p5[0]["filename"], r"^hh_daily_.*\.md$")
+        self.assertRegex(p5[0]["filename"], r"^hh_summary_.*\.md$")
         self.assertIn("https://hh.ru/vacancy/40", p5[0]["text"])
         self.assertNotIn("https://hh.ru/vacancy/10", p5[0]["text"])
         st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
-        self.assertEqual(len(st["summary"]["chunks"]), 1)
+        self.assertEqual(len(st["summary"]["parts"]), 1)
 
         seen = set(json.loads(hd.SEEN_PATH.read_text(encoding="utf-8")))
         self.assertTrue({"10", "20", "30", "40"} <= seen)
+
+    def test_ai_analysis_cached_and_merged_without_repeat(self):
+        calls = []
+
+        def fake_analyze(vacancies, **kwargs):
+            ids = [str(v.get("id") or "") for v in vacancies]
+            calls.append(ids)
+            recs = []
+            for vid in ids:
+                recs.append({
+                    "vacancy_id": vid, "category": "recommend",
+                    "why_fit": f"why-{vid}", "gaps": "gaps", "risks": "risks",
+                    "questions": ["q1"], "cover_letter": f"letter-{vid}",
+                })
+            return {
+                "enabled": True, "provider": "p", "model": "m",
+                "status": "analyzed", "reason": None,
+                "total": len(ids), "analyzed": len(ids),
+                "recommendations": recs, "notes": [], "diagnostics": [],
+                "errors": [],
+            }
+
+        with mock.patch.object(hd.hh_ai, "enabled", return_value=True), \
+                mock.patch.object(hd.hh_ai, "analyze_report_part",
+                                  side_effect=fake_analyze):
+            p1 = self._run("scheduled", ("10",))
+            p2 = self._run("scheduled", ("20",))
+            p3 = self._run("scheduled", ())
+        self.assertEqual(calls, [["10"], ["20"]])
+        self.assertEqual(p1[0]["text"].count("## Рекомендации ИИ"), 1)
+        self.assertIn("why-10", p1[0]["text"])
+        self.assertNotIn("why-20", p1[0]["text"])
+        self.assertEqual(p2[0]["text"].count("## Рекомендации ИИ"), 1)
+        self.assertIn("why-10", p2[0]["text"])
+        self.assertIn("why-20", p2[0]["text"])
+        self.assertIn("letter-10", p2[0]["text"])
+        self.assertIn("letter-20", p2[0]["text"])
+        self.assertEqual(p3[0]["text"].count("## Рекомендации ИИ"), 1)
+        self.assertIn("why-10", p3[0]["text"])
+        self.assertIn("why-20", p3[0]["text"])
+
+    def test_unified_document_dedups_status_changes_and_messages(self):
+        def msg(mid, text):
+            return {"id": mid, "time": f"2026-12-20 10:0{mid}",
+                    "author": "Работодатель (работодатель)", "text": text,
+                    "buttons": [], "vid": "10",
+                    "title": "Инженер автоматизации", "company": "ООО Ромашка"}
+
+        def change(code, status):
+            return {"time": "2026-12-20 10:00", "vid": "10",
+                    "title": "Инженер автоматизации", "company": "ООО Ромашка",
+                    "status": status, "code": code}
+
+        neg1 = self._neg_empty()
+        neg1.update({"status_changes": [change("C1", "Событие-1")],
+                     "new_messages": [msg(1, "MSG-1")]})
+        p1 = self._run("scheduled", ("10",), neg=neg1)
+        self.assertIn("MSG-1", p1[0]["text"])
+        neg2 = self._neg_empty()
+        neg2.update({"status_changes": [change("C1", "Событие-1"),
+                                        change("C2", "Событие-2")],
+                     "new_messages": [msg(1, "MSG-1"), msg(2, "MSG-2")]})
+        p2 = self._run("scheduled", (), neg=neg2)
+        text = p2[0]["text"]
+        self.assertEqual(text.count("# HH Scout — накопленная сводка"), 1)
+        self.assertEqual(text.count("## Изменения статусов за период"), 1)
+        self.assertNotIn("## Изменения статусов за сутки", text)
+        self.assertEqual(text.count("## Новые сообщения работодателей"), 1)
+        self.assertEqual(text.count("MSG-1"), 1)
+        self.assertEqual(text.count("MSG-2"), 1)
+        self.assertEqual(text.count("Событие-1"), 1)
+        self.assertEqual(text.count("Событие-2"), 1)
 
     def test_manual_without_accumulation_keeps_note(self):
         p = self._run("manual", ())
@@ -470,7 +569,7 @@ class CumulativeSummaryTests(DailyBase):
         self.assertEqual(p[0]["type"], "text")
         self.assertIn("новых вакансий и изменений нет", p[0]["text"])
         st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
-        self.assertEqual(st["summary"]["chunks"], [])
+        self.assertEqual(st["summary"]["parts"], [])
 
     def test_manual_without_new_data_returns_accumulated_and_clears(self):
         self._run("scheduled", ("10",))
@@ -480,13 +579,12 @@ class CumulativeSummaryTests(DailyBase):
         self.assertIn("https://hh.ru/vacancy/10", p[0]["text"])
         self.assertIn("закрываю окно (/hh)", p[0]["caption"])
         st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
-        self.assertEqual(st["summary"]["chunks"], [])
+        self.assertEqual(st["summary"]["parts"], [])
 
     def test_summary_limit_drops_oldest_and_keeps_seen(self):
-        self._run("scheduled", ("10",))
-        first = sorted((self.data / "reports").glob("hh_daily_*.md"))[0]
-        first_size = len(first.read_text(encoding="utf-8").encode("utf-8"))
-        hd.SUMMARY_MAX_BYTES = max(first_size * 2, 1024)
+        p1 = self._run("scheduled", ("10",))
+        one_bytes = len(p1[0]["text"].encode("utf-8"))
+        hd.SUMMARY_MAX_BYTES = max(one_bytes + 450, 500)
         p2 = self._run("scheduled", ("20",))
         self.assertEqual(len(p2), 1)
         self.assertRegex(p2[0]["filename"], r"^hh_summary_.*\.md$")
@@ -494,17 +592,17 @@ class CumulativeSummaryTests(DailyBase):
         self.assertIn("https://hh.ru/vacancy/20", p2[0]["text"])
         self.assertIn("Сработал лимит", p2[0]["text"])
         st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
-        self.assertEqual(len(st["summary"]["chunks"]), 1)
-        self.assertEqual(st["summary"]["chunks"][0]["file"],
-                         sorted((self.data / "reports").glob("hh_daily_*.md"))[-1].name)
+        self.assertEqual(len(st["summary"]["parts"]), 1)
+        self.assertTrue(st["summary"]["parts"][0]["file"].startswith("hh_part_"))
         self.assertEqual(st["summary"]["dropped"]["runs"], 1)
+        self.assertIsNotNone(st["summary"]["dropped"]["until"])
         seen = set(json.loads(hd.SEEN_PATH.read_text(encoding="utf-8")))
         self.assertTrue({"10", "20"} <= seen)
         # /hh сбрасывает и счётчик вытесненных прогонов
         self._run("manual", ())
         st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
         self.assertEqual(st["summary"]["dropped"]["runs"], 0)
-        self.assertEqual(st["summary"]["chunks"], [])
+        self.assertEqual(st["summary"]["parts"], [])
 
 
 class ArchiveCheckTests(DailyBase):

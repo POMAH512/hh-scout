@@ -35,6 +35,7 @@ CFG = hh_config.DailyConfig.from_env()
 
 DATA_DIR = PATHS.data_dir
 REPORTS_DIR = PATHS.reports_dir
+SUMMARY_DIR = PATHS.data_dir / "summary_parts"
 DAILY_STATE = PATHS.daily_state
 PENDING = PATHS.pending
 LOCK_PATH = PATHS.lock
@@ -500,6 +501,7 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
                     continue
                 buttons = (message.get("actions") or {}).get("text_buttons") or []
                 out["new_messages"].append({
+                    "id": mid,
                     "time": hs.fmt_dt(message.get("creationTime")),
                     "author": hs.negotiation_author(message, current),
                     "text": str(message.get("text") or "").strip(),
@@ -703,18 +705,25 @@ def _quote(text):
 
 def build_report(result, started, trigger, partial, errors, session_error,
                  block_error, status_rows, status_changes, new_messages,
-                 chats_ok, topics_count, negotiations_ok):
+                 chats_ok, topics_count, negotiations_ok,
+                 report_title=None, header_lines=None, changes_heading=None):
     lines = []
     title_date = started.strftime("%Y-%m-%d %H:%M")
     trig_ru = "ручной (/hh)" if trigger == "manual" else "плановый"
-    lines += [f"# HH Daily — {title_date} (МСК)", "",
-              f"- Прогон: {started:%Y-%m-%d %H:%M:%S} (МСК), {trig_ru}",
-              f"- Новых вакансий: {len(result['new_search']) + len(result['new_recs'])}"
-              f" (поиск: {len(result['new_search'])}, рекомендации HH: {len(result['new_recs'])})",
-              f"- Изменений статусов: {len(status_changes)}",
-              f"- Новых сообщений: {len(new_messages)}"]
-    if partial:
-        lines.append("- ⚠️ Прогон частичный — см. раздел «Ошибки и предупреждения» ниже.")
+    title = report_title or f"HH Daily — {title_date} (МСК)"
+    if header_lines is None:
+        lines += [f"# {title}", "",
+                  f"- Прогон: {started:%Y-%m-%d %H:%M:%S} (МСК), {trig_ru}",
+                  f"- Новых вакансий: {len(result['new_search']) + len(result['new_recs'])}"
+                  f" (поиск: {len(result['new_search'])}, рекомендации HH: {len(result['new_recs'])})",
+                  f"- Изменений статусов: {len(status_changes)}",
+                  f"- Новых сообщений: {len(new_messages)}"]
+        if partial:
+            lines.append("- ⚠️ Прогон частичный — см. раздел «Ошибки и предупреждения» ниже.")
+    else:
+        lines.append(f"# {title}")
+        lines.append("")
+        lines.extend(str(line) for line in header_lines)
     lines.append("")
     lines.append("## Новые вакансии")
     lines.append("")
@@ -767,7 +776,7 @@ def build_report(result, started, trigger, partial, errors, session_error,
                 f"{hs.fmt_dt(topic.get('creationTime'))} | "
                 f"{_md_cell(status_label)} | {archive_mark} | {reply} |")
         lines.append("")
-    lines.append("## Изменения статусов за сутки")
+    lines.append(f"## {changes_heading or 'Изменения статусов за сутки'}")
     lines.append("")
     if not negotiations_ok:
         lines.append("⚠️ Не проверено: список откликов недоступен.")
@@ -850,6 +859,170 @@ def attach_ai_section(report_text, result, skip_reason=None, resume_block_callba
                     + hh_ai.error_section(f"внутренняя ошибка: {exc}") + "\n")
         except Exception:
             return report_text
+
+
+def attach_ai_data(vacancies, skip_reason=None, resume_block_callback=None):
+    """Структурированный ИИ-анализ свежих вакансий для накопительной сводки."""
+    if not hh_ai.enabled():
+        return {"enabled": False}
+    try:
+        return hh_ai.analyze_report_part(
+            vacancies, resume_skip_reason=skip_reason,
+            resume_block_callback=resume_block_callback)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("ИИ-анализ: непредвиденная ошибка: %s", exc)
+        return {
+            "enabled": True,
+            "provider": "",
+            "model": "",
+            "status": "error",
+            "reason": f"внутренняя ошибка: {exc}",
+            "total": len(vacancies or []),
+            "analyzed": 0,
+            "recommendations": [],
+            "notes": [],
+            "diagnostics": [],
+            "errors": [],
+        }
+
+
+def _vacancy_id(vacancy):
+    if isinstance(vacancy, dict):
+        return str(vacancy.get("id") or "")
+    return ""
+
+
+def merge_summary_parts(parts):
+    new_search, new_recs, seen_vids = [], [], set()
+    status_changes, seen_events = [], set()
+    messages, seen_messages = [], set()
+    ai_parts = []
+    for part in parts or []:
+        if not isinstance(part, dict):
+            continue
+        for key, target in (("new_search", new_search), ("new_recs", new_recs)):
+            for vacancy in part.get(key) or []:
+                vid = _vacancy_id(vacancy)
+                if vid and vid in seen_vids:
+                    continue
+                if vid:
+                    seen_vids.add(vid)
+                target.append(vacancy)
+        for event in part.get("status_changes") or []:
+            if not isinstance(event, dict):
+                continue
+            key = (str(event.get("vid") or ""), str(event.get("time") or ""),
+                   str(event.get("status") or ""), str(event.get("code") or ""))
+            if key in seen_events:
+                continue
+            seen_events.add(key)
+            status_changes.append(event)
+        for message in part.get("new_messages") or []:
+            if not isinstance(message, dict):
+                continue
+            mid = message.get("id")
+            if mid is not None:
+                key = (str(message.get("vid") or ""), "id", str(mid))
+            else:
+                key = (str(message.get("vid") or ""), str(message.get("time") or ""),
+                       str(message.get("author") or ""), str(message.get("text") or ""))
+            if key in seen_messages:
+                continue
+            seen_messages.add(key)
+            messages.append(message)
+        if isinstance(part.get("ai"), dict):
+            ai_parts.append(part["ai"])
+    status_changes.sort(key=lambda e: str(e.get("time") or ""))
+    return {
+        "new_search": new_search, "new_recs": new_recs,
+        "status_changes": status_changes, "new_messages": messages,
+        "ai": ai_parts,
+    }
+
+
+def build_unified_report(state, parts, started, trigger, partial, errors,
+                         session_error, block_error, status_rows, chat_ok,
+                         negotiations_ok, result, content, max_bytes):
+    merged = merge_summary_parts(parts)
+    nsearch = len(merged["new_search"])
+    nrec = len(merged["new_recs"])
+    total_vac = nsearch + nrec
+    total_sc = len(merged["status_changes"])
+    total_msg = len(merged["new_messages"])
+    fresh_search = len(result.get("new_search") or [])
+    fresh_recs = len(result.get("new_recs") or [])
+    fresh_changes = len(result.get("status_changes") or [])
+    fresh_messages = len(result.get("new_messages") or [])
+    if content:
+        bits = []
+        if fresh_search + fresh_recs:
+            bits.append(f"вакансий +{fresh_search + fresh_recs} "
+                        f"(поиск {fresh_search}, рек {fresh_recs})")
+        if fresh_changes:
+            bits.append(f"изменений статусов {fresh_changes}")
+        if fresh_messages:
+            bits.append(f"сообщений {fresh_messages}")
+        fresh_line = ", ".join(bits) if bits else "новых данных нет"
+    else:
+        fresh_line = "новых данных нет"
+    header_lines = [
+        (f"- Сформировано: {started:%Y-%m-%d %H:%M:%S} (МСК), "
+         + ("ручной запуск (/hh)" if trigger == "manual" else "плановый")),
+        f"- Окно с: {state.get('opened_at') or '—'}; прогонов в сводке: {len(parts)}",
+        (f"- Накоплено: вакансий {total_vac} (поиск: {nsearch}, рекомендации HH: {nrec}); "
+         f"изменений статусов: {total_sc}; сообщений: {total_msg}"),
+        f"- Текущий прогон: {fresh_line}",
+    ]
+    dropped = state.get("dropped") or {}
+    if dropped.get("runs"):
+        header_lines.append(
+            f"- ⚠️ Сработал лимит {hh_summary.format_limit(max_bytes)}: из сводки убраны "
+            f"самые старые прогоны ({dropped['runs']} шт., до {dropped.get('until') or '—'}). "
+            "Полные отчёты и порции сохранены в data/reports/ и data/summary_parts/.")
+    if partial:
+        header_lines.append("- ⚠️ Текущий прогон частичный — см. раздел "
+                            "«Ошибки и предупреждения» ниже.")
+    merged_result = {
+        "new_search": merged["new_search"], "new_recs": merged["new_recs"],
+        "status_changes": merged["status_changes"], "new_messages": merged["new_messages"],
+        "errors": [],
+    }
+    text = build_report(
+        merged_result, started, trigger, partial, errors, session_error,
+        block_error, status_rows, merged["status_changes"],
+        merged["new_messages"], chat_ok, len(status_rows or []), negotiations_ok,
+        report_title="HH Scout — накопленная сводка",
+        header_lines=header_lines,
+        changes_heading="Изменения статусов за период")
+    ai_section = hh_ai.render_cached_section(merged["ai"], merged["new_search"] + merged["new_recs"])
+    if ai_section:
+        text = text.rstrip() + "\n\n" + ai_section.rstrip() + "\n"
+    return text
+
+
+def make_summary_caption(result, started, partial, trigger, nparts,
+                         reminder=False, dropped_runs=0):
+    nsearch = len(result.get("new_search") or [])
+    nrec = len(result.get("new_recs") or [])
+    parts = [f"HH Scout — сводка {started:%Y-%m-%d %H:%M}"]
+    if reminder:
+        parts.append("новых данных нет")
+    else:
+        parts.append(f"вакансий +{nsearch + nrec} (поиск {nsearch}, рек {nrec})")
+        if result.get("status_changes"):
+            parts.append(f"изменений статусов {len(result['status_changes'])}")
+        if result.get("new_messages"):
+            parts.append(f"сообщений {len(result['new_messages'])}")
+    parts.append(f"в сводке прогонов {nparts}")
+    if trigger == "manual":
+        parts.append("закрываю окно (/hh)")
+    elif reminder:
+        parts.append("напиши /hh, чтобы закрыть сводку")
+    if dropped_runs:
+        parts.append(f"⚠️ убрано старых прогонов по лимиту: {dropped_runs}")
+    if partial:
+        parts.append("⚠️ частичный прогон")
+    return ", ".join(parts)[:1024]
 
 
 def make_caption(result, started, partial):
@@ -1114,13 +1287,18 @@ def run_locked(trigger="scheduled", dry_run=False):
                    or result["status_changes"] or result["new_messages"])
     report_path = None
     report_text = None
+    ai_part = None
+    fresh_vacancies = list(result["new_search"]) + list(result["new_recs"])
     if content:
+        ai_part = attach_ai_data(fresh_vacancies, ai_skip_reason,
+                                 _register_ai_hh_block)
         report_text = build_report(
             result, started, trigger, partial, result["errors"], session_error,
             block_error, status_rows, result["status_changes"],
             result["new_messages"], chat_ok, len(status_rows or []), negotiations_ok)
-        report_text = attach_ai_section(report_text, result, ai_skip_reason,
-                                        _register_ai_hh_block)
+        ai_section = hh_ai.render_ai_part(ai_part, fresh_vacancies)
+        if ai_section:
+            report_text = report_text.rstrip() + "\n\n" + ai_section.rstrip() + "\n"
         if dry_run:
             report_path = unique_report_path(started)
             try:
@@ -1142,8 +1320,10 @@ def run_locked(trigger="scheduled", dry_run=False):
             result, started, trigger, partial, result["errors"], session_error,
             block_error, status_rows, result["status_changes"],
             result["new_messages"], chat_ok, len(status_rows or []), negotiations_ok)
-        report_text = attach_ai_section(report_text, result, ai_skip_reason,
-                                        _register_ai_hh_block)
+        empty_ai = attach_ai_data([], ai_skip_reason, _register_ai_hh_block)
+        ai_section = hh_ai.render_ai_part(empty_ai, [])
+        if ai_section:
+            report_text = report_text.rstrip() + "\n\n" + ai_section.rstrip() + "\n"
         report_path = unique_report_path(started)
         write_text_atomic(report_path, report_text)
         log.info("dry-run отчёт (без изменений): %s", report_path)
@@ -1155,48 +1335,47 @@ def run_locked(trigger="scheduled", dry_run=False):
     # --- накопительная сводка до /hh ---
     summary_work = hh_summary.normalize_summary(next_state.get("summary"))
     if content and report_path is not None:
-        summary_work = hh_summary.add_chunk(
-            summary_work, report_path, at=started.strftime("%Y-%m-%d %H:%M"),
-            new_search=len(result["new_search"]),
-            new_recs=len(result["new_recs"]),
-            status_changes=len(result["status_changes"]),
-            new_messages=len(result["new_messages"]))
-    digest = None
-    if summary_work.get("chunks"):
-        digest = hh_summary.render_digest(
-            summary_work, REPORTS_DIR, max_bytes=SUMMARY_MAX_BYTES,
+        part_payload = {
+            "at": started.strftime("%Y-%m-%d %H:%M"),
+            "trigger": trigger,
+            "new_search": result["new_search"],
+            "new_recs": result["new_recs"],
+            "status_changes": result["status_changes"],
+            "new_messages": result["new_messages"],
+            "ai": ai_part or {"enabled": False},
+        }
+        try:
+            part_path = hh_summary.write_part(SUMMARY_DIR, started, part_payload)
+        except OSError as exc:
+            log.error("не удалось сохранить порцию сводки: %s", exc)
+            return 1
+        summary_work = hh_summary.add_part(
+            summary_work, part_path, at=started.strftime("%Y-%m-%d %H:%M"),
+            trigger=trigger)
+    window = None
+    if summary_work.get("parts"):
+        def _render_unified(state, parts):
+            return build_unified_report(
+                state, parts, started, trigger, partial, result["errors"],
+                session_error, block_error, status_rows, chat_ok, negotiations_ok,
+                result, content, SUMMARY_MAX_BYTES)
+
+        window = hh_summary.render_window(
+            summary_work, SUMMARY_DIR, max_bytes=SUMMARY_MAX_BYTES,
+            render_fn=_render_unified,
             now_text=started.strftime("%Y-%m-%d %H:%M"))
-        summary_work = digest["summary"]
+        summary_work = window["summary"]
 
     deliveries = list(alerts)
-    sent_digest = False
-    if digest is not None and digest["chunks"]:
-        single_chunk = (len(digest["chunks"]) == 1
-                        and not digest["summary"]["dropped"]["runs"]
-                        and not digest["truncated"]
-                        and not digest["missing"])
-        chunk_text = ""
-        if single_chunk:
-            chunk_name = digest["chunks"][0]["file"]
-            try:
-                chunk_text = (REPORTS_DIR / chunk_name).read_text(encoding="utf-8")
-            except OSError:
-                single_chunk = False
-        if single_chunk:
-            if content and report_path is not None and chunk_name == report_path.name:
-                caption = make_caption(result, started, partial)
-            elif trigger == "manual":
-                caption = make_digest_caption(
-                    result, started, partial, trigger, digest, reminder=True)
-            else:
-                caption = make_reminder_caption(digest, started)
-            deliveries.append(document_payload(chunk_name, chunk_text, caption))
-        else:
-            caption = make_digest_caption(
-                result, started, partial, trigger, digest, reminder=not content)
-            digest_name = f"hh_summary_{started:%Y-%m-%d_%H%M}.md"
-            deliveries.append(document_payload(digest_name, digest["text"], caption))
-        sent_digest = True
+    sent_summary = False
+    if window is not None and window.get("text") and summary_work.get("parts"):
+        reminder = not content
+        caption = make_summary_caption(
+            result, started, partial, trigger, len(summary_work["parts"]),
+            reminder=reminder, dropped_runs=window.get("dropped_total", 0))
+        digest_name = f"hh_summary_{started:%Y-%m-%d_%H%M}.md"
+        deliveries.append(document_payload(digest_name, window["text"], caption))
+        sent_summary = True
     elif trigger == "manual":
         note = (f"HH Scout: запуск выполнен ({started:%Y-%m-%d %H:%M}) — "
                 "новых вакансий и изменений нет.")
@@ -1204,15 +1383,15 @@ def run_locked(trigger="scheduled", dry_run=False):
             note += " Ошибки: " + "; ".join(result["errors"][:3])
         deliveries.append(text_payload(note))
 
-    if trigger == "manual" and digest is not None:
+    if trigger == "manual" and sent_summary:
         # /hh закрывает окно после успешной доставки: снимок состояния очищает накопитель
         next_state["summary"] = hh_summary.empty_summary()
     else:
         next_state["summary"] = summary_work
-    if sent_digest:
+    if sent_summary:
         log.info("сводка: прогонов %d, выброшено по лимиту %d, размер %d байт",
-                 digest["totals"]["chunks"], digest["dropped_total"],
-                 len(digest["text"].encode("utf-8")))
+                 len(summary_work["parts"]), window.get("dropped_total", 0),
+                 len(window["text"].encode("utf-8")))
 
     snapshot = make_snapshot(next_state, next_seen, next_history)
     if deliveries:

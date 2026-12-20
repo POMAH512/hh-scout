@@ -899,7 +899,7 @@ def render_section(result, cfg):
     notes = result.get("notes") or []
     diagnostics = result.get("diagnostics") or []
     lines = ["## Рекомендации ИИ", "",
-             f"- **Модель:** {cfg.model_label()}",
+             f"- **Модель:** {result.get('model_label') or cfg.model_label()}",
              f"- **Проанализировано вакансий:** {analyzed} из {total}"]
     for note in notes:
         lines.append(f"- ⚠️ {_one_line(note)}")
@@ -952,6 +952,163 @@ def skipped_section(reason, cfg=None):
             "Основной отчёт сформирован без рекомендаций ИИ.")
 
 
+def analyze_report_part(vacancies, config=None, resume=None, chat_fn=None,
+                         persist_usage=True, resume_skip_reason=None,
+                         resume_block_callback=None):
+    """Структурированный ИИ-анализ порции для накопительной сводки.
+
+    Никогда не бросает исключения наружу; ошибки/пропуски сохраняются в полях
+    status/reason части, чтобы их можно было показать в общем отчёте.
+    """
+    cfg = config or AIConfig.from_env()
+    vacs = list(vacancies or [])
+    part = {
+        "enabled": bool(cfg.enabled),
+        "provider": cfg.provider,
+        "model": cfg.model,
+        "status": "disabled",
+        "reason": None,
+        "total": len(vacs),
+        "analyzed": 0,
+        "recommendations": [],
+        "notes": [],
+        "diagnostics": [],
+        "errors": [],
+    }
+    if not cfg.enabled:
+        return part
+    if not vacs:
+        part["status"] = "no_vacancies"
+        part["total"] = 0
+        return part
+    if resume is None and resume_skip_reason:
+        part["status"] = "skipped"
+        part["reason"] = str(resume_skip_reason)
+        return part
+    try:
+        preferences = cfg.read_preferences()
+        if resume is None:
+            resume = hr.fetch_resume_profile()
+        else:
+            resume = hr.normalize_resume_profile(resume)
+        records = records_from_vacancies(vacs)
+        result = analyze_vacancies(records, resume, preferences, cfg,
+                                   chat_fn=chat_fn, persist_usage=persist_usage)
+        part.update({
+            "status": "analyzed",
+            "total": int(result.get("total") or 0),
+            "analyzed": int(result.get("analyzed") or 0),
+            "recommendations": result.get("recommendations") or [],
+            "notes": result.get("notes") or [],
+            "diagnostics": result.get("diagnostics") or [],
+            "errors": result.get("errors") or [],
+        })
+    except hr.ResumeBlocked as exc:
+        log.warning("ИИ-анализ пропущен: %s", exc)
+        if resume_block_callback is not None:
+            try:
+                resume_block_callback(exc)
+            except Exception as cb_exc:  # noqa: BLE001
+                log.warning("не удалось учесть блокировку HH от ИИ-анализа: %s", cb_exc)
+        part["status"] = "skipped"
+        part["reason"] = str(exc)
+    except Exception as exc:  # noqa: BLE001 — ИИ не должен ломать основной отчёт
+        log.warning("ИИ-анализ не выполнен: %s", exc)
+        part["status"] = "error"
+        part["reason"] = str(exc)
+    return part
+
+
+def _part_config(part):
+    return AIConfig(enabled=True,
+                    provider=str(part.get("provider") or DEFAULT_PROVIDER),
+                    model=str(part.get("model") or DEFAULT_MODEL))
+
+
+def render_ai_part(part, vacancies, config=None):
+    """Markdown-раздел ИИ для одной порции (без повторного вызова модели)."""
+    if not isinstance(part, dict) or not part.get("enabled"):
+        return ""
+    cfg = config if (config is not None and getattr(config, "enabled", False)) else _part_config(part)
+    status = part.get("status")
+    if status == "no_vacancies":
+        return ("## Рекомендации ИИ\n\n"
+                "Новых вакансий для ИИ-анализа в этом прогоне нет.")
+    if status == "skipped":
+        return skipped_section(part.get("reason") or "", cfg)
+    if status == "error":
+        return error_section(part.get("reason") or "", cfg)
+    result = {
+        "total": int(part.get("total") or 0),
+        "analyzed": int(part.get("analyzed") or 0),
+        "recommendations": part.get("recommendations") or [],
+        "vacancies": {r["id"]: r for r in records_from_vacancies(vacancies or [])},
+        "errors": part.get("errors") or [],
+        "notes": part.get("notes") or [],
+        "diagnostics": part.get("diagnostics") or [],
+    }
+    return render_section(result, cfg)
+
+
+def render_cached_section(parts, vacancies):
+    """Один общий раздел «Рекомендации ИИ» по всем накопленным порциям."""
+    active = [p for p in (parts or [])
+              if isinstance(p, dict) and p.get("enabled")]
+    if not active:
+        return ""
+    labels, recs, notes, diagnostics, errors = [], [], [], [], []
+    rec_ids = set()
+    total = analyzed = 0
+    for part in active:
+        provider = str(part.get("provider") or "")
+        model = str(part.get("model") or "")
+        label = f"{provider} / {model}".strip(" /") or "—"
+        if label not in labels:
+            labels.append(label)
+        try:
+            total += max(0, int(part.get("total") or 0))
+        except (TypeError, ValueError):
+            pass
+        try:
+            analyzed += max(0, int(part.get("analyzed") or 0))
+        except (TypeError, ValueError):
+            pass
+        for rec in part.get("recommendations") or []:
+            if not isinstance(rec, dict):
+                continue
+            vid = str(rec.get("vacancy_id") or "")
+            if vid and vid in rec_ids:
+                continue
+            if vid:
+                rec_ids.add(vid)
+            recs.append(rec)
+        notes.extend(str(x) for x in (part.get("notes") or []) if str(x))
+        diagnostics.extend(str(x) for x in (part.get("diagnostics") or []) if str(x))
+        for err in part.get("errors") or []:
+            if str(err):
+                errors.append(str(err))
+        status = part.get("status")
+        if status == "skipped":
+            reason = _one_line(part.get("reason")) or "получение данных невозможно"
+            notes.append(f"ИИ-анализ пропущен в одном из прогонов: {reason}")
+        elif status == "error":
+            reason = _one_line(part.get("reason")) or "неизвестная ошибка"
+            errors.append(f"в одном из прогонов: {reason}")
+    if total == 0:
+        return ""
+    result = {
+        "total": total,
+        "analyzed": analyzed,
+        "recommendations": recs,
+        "vacancies": {r["id"]: r for r in records_from_vacancies(vacancies or [])},
+        "errors": errors,
+        "notes": notes,
+        "diagnostics": diagnostics,
+        "model_label": ", ".join(labels),
+    }
+    return render_section(result, _part_config(active[-1]))
+
+
 def append_to_report(report_text, vacancies, config=None, resume=None,
                      chat_fn=None, persist_usage=True, resume_skip_reason=None,
                      resume_block_callback=None):
@@ -968,33 +1125,13 @@ def append_to_report(report_text, vacancies, config=None, resume=None,
     if not cfg.enabled:
         return report_text
     base = str(report_text or "").rstrip()
-    if not vacancies:
-        section = ("## Рекомендации ИИ\n\n"
-                   "Новых вакансий для ИИ-анализа в этом прогоне нет.")
-        return base + "\n\n" + section + "\n"
-    if resume is None and resume_skip_reason:
-        return base + "\n\n" + skipped_section(resume_skip_reason, cfg) + "\n"
-    try:
-        preferences = cfg.read_preferences()
-        if resume is None:
-            resume = hr.fetch_resume_profile()
-        else:
-            resume = hr.normalize_resume_profile(resume)
-        records = records_from_vacancies(vacancies)
-        result = analyze_vacancies(records, resume, preferences, cfg,
-                                   chat_fn=chat_fn, persist_usage=persist_usage)
-        section = render_section(result, cfg)
-    except hr.ResumeBlocked as exc:
-        log.warning("ИИ-анализ пропущен: %s", exc)
-        if resume_block_callback is not None:
-            try:
-                resume_block_callback(exc)
-            except Exception as cb_exc:  # noqa: BLE001
-                log.warning("не удалось учесть блокировку HH от ИИ-анализа: %s", cb_exc)
-        section = skipped_section(str(exc), cfg)
-    except Exception as exc:  # noqa: BLE001 — ИИ не должен ломать основной отчёт
-        log.warning("ИИ-анализ не выполнен: %s", exc)
-        section = error_section(str(exc), cfg)
+    part = analyze_report_part(
+        vacancies, config=cfg, resume=resume, chat_fn=chat_fn,
+        persist_usage=persist_usage, resume_skip_reason=resume_skip_reason,
+        resume_block_callback=resume_block_callback)
+    section = render_ai_part(part, vacancies, config=cfg)
+    if not section:
+        return report_text
     return base + "\n\n" + section.rstrip() + "\n"
 
 

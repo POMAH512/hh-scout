@@ -507,5 +507,91 @@ class CumulativeSummaryTests(DailyBase):
         self.assertEqual(st["summary"]["chunks"], [])
 
 
+class ArchiveCheckTests(DailyBase):
+    def _site_state(self):
+        return {
+            "applicantNegotiations": {"topicList": [
+                {"id": 1, "vacancyId": 10,
+                 "creationTime": "2026-12-19T10:00:00+03:00",
+                 "lastState": "RESPONSE", "discardReason": None,
+                 "lastModified": "2026-12-19T10:00:00+03:00"},
+                {"id": 2, "vacancyId": 20,
+                 "creationTime": "2026-12-19T11:00:00+03:00",
+                 "lastState": "DISCARD", "discardReason": "DISCARD_BY_EMPLOYER",
+                 "lastModified": "2026-12-19T11:00:00+03:00"},
+            ]},
+            "vacanciesShort": {"vacanciesList": [
+                {"vacancyId": 10, "name": "Python-разработчик",
+                 "company": {"name": "ООО Пример"}},
+                {"vacancyId": 20, "name": "Инженер",
+                 "company": {"name": "ООО Второй"}},
+            ]},
+        }
+
+    def test_collect_marks_archive_and_adds_event_once(self):
+        state_data = self._site_state()
+
+        class FakeSite:
+            def fetch(self, url, cookie=None):
+                return "RAW"
+
+            def state(self, raw):
+                return state_data
+
+        calls = []
+
+        def fake_archived(site, vid, cookie=None):
+            calls.append(str(vid))
+            return str(vid) == "10"
+
+        prev_state = {"last_seen_message_ids": {},
+                      "last_status_sync_at": "2026-12-19 21:00:00",
+                      "archived_vacancies": {}}
+        with mock.patch.object(hd.hs, "vacancy_archived", side_effect=fake_archived):
+            out = hd.collect_negotiations(FakeSite(), "sid=1", prev_state,
+                                          datetime(2026, 12, 20, 9, 0))
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["errors"], [])
+        self.assertEqual(calls, ["10", "20"])
+        rows = {r["vid"]: r for r in out["status_rows"]}
+        self.assertEqual(rows["10"]["status"], "Архив без ответа")
+        self.assertTrue(rows["10"]["archived"])
+        self.assertEqual(rows["20"]["status"], "Отказ работодателя")
+        self.assertFalse(rows["20"]["archived"])
+        self.assertEqual(out["newly_archived"], ["10"])
+        self.assertEqual(out["archived_vacancies"],
+                         {"10": "2026-12-20 09:00"})
+        archived_events = [c for c in out["status_changes"]
+                           if c["vid"] == "10" and c["code"] == "ARCHIVED"]
+        self.assertEqual(len(archived_events), 1)
+        self.assertEqual(archived_events[0]["status"], "Вакансия в архиве")
+        codes = [e["code"] for e in out["next_history"]["topics"]["1"]["events"]]
+        self.assertEqual(codes, ["RESPONSE", "ARCHIVED"])
+
+        # второй прогон: известный архив не перепроверяется и событие не дублируется
+        hd.HISTORY_PATH.write_text(json.dumps(out["next_history"], ensure_ascii=False),
+                                   encoding="utf-8")
+        calls2 = []
+
+        def fake_archived2(site, vid, cookie=None):
+            calls2.append(str(vid))
+            return False
+
+        prev_state2 = {"last_seen_message_ids": {},
+                       "last_status_sync_at": "2026-12-20 09:00:00",
+                       "archived_vacancies": out["archived_vacancies"]}
+        with mock.patch.object(hd.hs, "vacancy_archived", side_effect=fake_archived2):
+            out2 = hd.collect_negotiations(FakeSite(), "sid=1", prev_state2,
+                                           datetime(2026, 12, 20, 10, 0))
+        self.assertEqual(calls2, ["20"])
+        self.assertEqual(out2["newly_archived"], [])
+        rows2 = {r["vid"]: r for r in out2["status_rows"]}
+        self.assertEqual(rows2["10"]["status"], "Архив без ответа")
+        self.assertEqual([c for c in out2["status_changes"]
+                          if c["code"] == "ARCHIVED"], [])
+        codes2 = [e["code"] for e in out2["next_history"]["topics"]["1"]["events"]]
+        self.assertEqual(codes2, ["RESPONSE", "ARCHIVED"])
+
+
 if __name__ == "__main__":
     unittest.main()

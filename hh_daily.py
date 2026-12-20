@@ -300,6 +300,7 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
         "topics": [], "vacancies": {}, "chats": {}, "applied": set(),
         "status_rows": [], "status_changes": [], "new_messages": [],
         "new_chat_markers": {}, "chat_ok": {}, "next_history": None,
+        "archived_vacancies": {}, "newly_archived": [],
     }
     try:
         raw = site.fetch("https://hh.ru/applicant/negotiations", cookie=cookie)
@@ -384,6 +385,51 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
         vid = str(topic.get("vacancyId") or "")
         if vid.isdigit():
             out["applied"].add(vid)
+    # --- проверка архива вакансий, на которые есть отклики ---
+    prev_archived = prev_state.get("archived_vacancies")
+    archived_now = {}
+    if isinstance(prev_archived, dict):
+        for key, value in prev_archived.items():
+            key = str(key)
+            if key.isdigit():
+                archived_now[key] = str(value or "")
+    archive_time = now_naive_dt.strftime("%Y-%m-%d %H:%M")
+    newly_archived = []
+    check_vids = []
+    for topic in topics:
+        vid = str(topic.get("vacancyId") or "")
+        if vid.isdigit() and vid not in check_vids:
+            check_vids.append(vid)
+    for vid in check_vids:
+        if vid in archived_now:
+            continue
+        try:
+            flag = hs.vacancy_archived(site, vid, cookie=cookie)
+        except BlockedError as exc:
+            out["block_error"] = exc
+            out["errors"].append(f"Проверка архива {vid}: {exc}")
+            break
+        except SessionError as exc:
+            out["session_error"] = out["session_error"] or str(exc)
+            out["errors"].append(f"Проверка архива {vid}: {exc}")
+            break
+        except hs.APIError as exc:
+            out["errors"].append(f"Проверка архива {vid}: {exc}")
+            break
+        except Exception as exc:  # noqa: BLE001 — проверка архива не должна ломать отчёт
+            msg = str(exc)
+            if _is_block_text(msg):
+                out["block_error"] = BlockedError(msg)
+            out["errors"].append(f"Проверка архива {vid}: {msg}")
+            break
+        if flag is True:
+            archived_now[vid] = archive_time
+            newly_archived.append(vid)
+            log.info("архив: вакансия %s в архиве", vid)
+        elif flag is None:
+            out["errors"].append(f"Проверка архива {vid}: статус не определён")
+    out["archived_vacancies"] = archived_now
+    out["newly_archived"] = newly_archived
     prev_markers = prev_state.get("last_seen_message_ids") or {}
     for topic in topics:
         vid = str(topic.get("vacancyId") or "")
@@ -416,7 +462,9 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
             last_reply = "—"
         out["status_rows"].append({
             "vid": vid, "title": title, "company": company, "vacancy": vacancy,
-            "topic": topic, "status": hs.negotiation_state(topic),
+            "topic": topic,
+            "status": hs.negotiation_display_status(topic, vid in archived_now),
+            "archived": vid in archived_now,
             "last_reply": last_reply,
         })
         if isinstance(chat, dict):
@@ -449,6 +497,20 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
         "topics": topics, "vacancies": vacancies, "chats": chats,
     }
     new_history = hs.update_negotiation_history(bundle, persist=False)
+    if newly_archived:
+        newly_set = set(newly_archived)
+        for entry in (new_history.get("topics") or {}).values():
+            if not isinstance(entry, dict):
+                continue
+            vid = str(entry.get("vacancy_id") or "")
+            if vid not in newly_set:
+                continue
+            events = entry.setdefault("events", [])
+            if not any(isinstance(ev, dict) and ev.get("code") == "ARCHIVED"
+                       for ev in events):
+                events.append({"time": archive_time,
+                               "status": "Вакансия в архиве",
+                               "code": "ARCHIVED"})
     out["next_history"] = new_history
     cutoff = _status_cutoff(prev_state, now_naive_dt)
     changes = []
@@ -847,6 +909,8 @@ def run_locked(trigger="scheduled", dry_run=False):
         cleanup_orphan_temps()
     state = load_daily_state()
     state["summary"] = hh_summary.normalize_summary(state.get("summary"))
+    if not isinstance(state.get("archived_vacancies"), dict):
+        state["archived_vacancies"] = {}
     seen = load_seen()
     history = load_history()
 
@@ -900,6 +964,8 @@ def run_locked(trigger="scheduled", dry_run=False):
             result["new_messages"] = neg["new_messages"]
             next_markers = neg["new_chat_markers"]
             chat_ok = neg["chat_ok"]
+            if isinstance(neg.get("archived_vacancies"), dict):
+                next_state["archived_vacancies"] = neg["archived_vacancies"]
             if neg["next_history"] is not None:
                 next_history = neg["next_history"]
     # 2. Обычный поиск (публичный сайт)

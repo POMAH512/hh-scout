@@ -551,6 +551,38 @@ class Site:
             raise ScoutError(f"Вакансия {vid}: страница hh.ru без данных.")
         return site_vacancy(v)
 
+
+def vacancy_archived(site, vid, cookie=None):
+    """Проверить, находится ли вакансия в архиве hh.ru.
+
+    True — в архиве (включая HTTP 404/страницу с сообщением об архиве),
+    False — активна, None — не удалось определить по данным страницы.
+    """
+    url = site.base + "/vacancy/" + quote(str(vid), safe="")
+    try:
+        raw = site.fetch(url, cookie=cookie)
+    except APIError as exc:
+        if exc.status == 404:
+            return True
+        raise
+    try:
+        state = site.state(raw)
+    except ScoutError:
+        low = str(raw or "").lower()
+        if ("вакансия в архиве" in low or "вакансия находится в архиве" in low
+                or "вакансия удалена" in low):
+            return True
+        raise
+    view = state.get("vacancyView") if isinstance(state, dict) else None
+    full = view.get("vacancyFull") if isinstance(view, dict) else None
+    vacancy = full.get("vacancy") if isinstance(full, dict) else None
+    if not isinstance(vacancy, dict):
+        return None
+    status = vacancy.get("status")
+    if not isinstance(status, dict) or "archived" not in status:
+        return None
+    return bool(status.get("archived"))
+
 def site_search(site, args):
     """Собрать кандидатов из выдачи и отфильтровать грубо.
 
@@ -1122,6 +1154,16 @@ def negotiation_state(t):
     return state or "—"
 
 
+def negotiation_display_status(topic, archived=False):
+    """Статус для таблицы откликов: архивные помечаются отдельно."""
+    label = negotiation_state(topic)
+    if archived:
+        if label == "В рассмотрении (ждём ответа)":
+            return "Архив без ответа"
+        return "Архив"
+    return label
+
+
 def negotiation_author(m, current):
     display = m.get("participantDisplay") or {}
     pid = str(m.get("participantId") or "")
@@ -1226,9 +1268,14 @@ def update_negotiation_history(data, persist=True):
             if company:
                 entry["company"] = company
             events = entry.setdefault("events", [])
+            last_code = None
+            for event in reversed(events):
+                if isinstance(event, dict) and event.get("code") != "ARCHIVED":
+                    last_code = event.get("code")
+                    break
             if not events:
                 events.append({"time": synced_at, "status": label, "code": code})
-            elif code != events[-1].get("code"):
+            elif code != last_code:
                 events.append({"time": synced_at, "status": label, "code": code})
     if persist:
         save(HISTORY, history)

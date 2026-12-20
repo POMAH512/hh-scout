@@ -608,5 +608,85 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(report.count("\n## "), 2)
 
 
+class VacancyArchiveTests(unittest.TestCase):
+    def _site(self, raw="", state=None, fetch_exc=None, state_exc=None):
+        class FakeSite:
+            base = "https://hh.ru"
+
+            def fetch(self, url, cookie=None):
+                if fetch_exc is not None:
+                    raise fetch_exc
+                return raw
+
+            def state(self, raw_value):
+                if state_exc is not None:
+                    raise state_exc
+                return state
+
+        return FakeSite()
+
+    def test_vacancy_archived_variants(self):
+        active = {"vacancyView": {"vacancyFull": {"vacancy": {"status": {"archived": False}}}}}
+        archived = {"vacancyView": {"vacancyFull": {"vacancy": {"status": {"archived": True}}}}}
+        self.assertFalse(h.vacancy_archived(self._site(state=active), "10"))
+        self.assertTrue(h.vacancy_archived(self._site(state=archived), "10"))
+        self.assertIsNone(h.vacancy_archived(self._site(state={"vacancyView": {}}), "10"))
+        self.assertTrue(h.vacancy_archived(
+            self._site(raw="<html>Вакансия в архиве</html>",
+                       state_exc=h.ScoutError("Неожиданный формат страницы hh.ru — сбор остановлен.")),
+            "10"))
+        with self.assertRaises(h.ScoutError):
+            h.vacancy_archived(
+                self._site(raw="<html>другое</html>",
+                           state_exc=h.ScoutError("Неожиданный формат страницы hh.ru — сбор остановлен.")),
+                "10")
+        self.assertTrue(h.vacancy_archived(self._site(fetch_exc=h.APIError(404)), "10"))
+        with self.assertRaises(h.APIError):
+            h.vacancy_archived(self._site(fetch_exc=h.APIError(500)), "10")
+
+    def test_negotiation_display_status(self):
+        self.assertEqual(h.negotiation_display_status({"lastState": "RESPONSE"}, True),
+                         "Архив без ответа")
+        self.assertEqual(h.negotiation_display_status(
+            {"lastState": "DISCARD", "discardReason": "DISCARD_BY_EMPLOYER"}, True),
+            "Архив")
+        self.assertEqual(h.negotiation_display_status({"lastState": "RESPONSE"}, False),
+                         "В рассмотрении (ждём ответа)")
+
+    def test_update_history_does_not_repeat_status_after_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_history = h.HISTORY
+            h.HISTORY = Path(tmp) / "negotiations_history.json"
+            try:
+                topic = {
+                    "id": 1, "vacancyId": 10,
+                    "creationTime": "2026-12-15T23:00:00+03:00",
+                    "initialTopicType": "RESPONSE_BY_APPLICANT",
+                    "lastState": "RESPONSE", "discardReason": None,
+                    "lastModified": "2026-12-15T23:00:00+03:00",
+                }
+                data = {"fetched_at": "2026-12-16 22:00",
+                        "vacancies": {"10": {"name": "V", "company": {"name": "C"}}},
+                        "topics": [topic]}
+                history = h.update_negotiation_history(data)
+                events = history["topics"]["1"]["events"]
+                events.append({"time": "2026-12-17 09:00",
+                               "status": "Вакансия в архиве", "code": "ARCHIVED"})
+                h.save(h.HISTORY, history)
+                again = h.update_negotiation_history(dict(data, fetched_at="2026-12-17 10:00"))
+                self.assertEqual([e["code"] for e in again["topics"]["1"]["events"]],
+                                 ["RESPONSE", "ARCHIVED"])
+                changed = h.update_negotiation_history({
+                    "fetched_at": "2026-12-17 11:00",
+                    "vacancies": data["vacancies"],
+                    "topics": [dict(topic, lastState="DISCARD",
+                                    discardReason="DISCARD_BY_EMPLOYER")],
+                })
+                self.assertEqual([e["code"] for e in changed["topics"]["1"]["events"]],
+                                 ["RESPONSE", "ARCHIVED", "DISCARD:DISCARD_BY_EMPLOYER"])
+            finally:
+                h.HISTORY = old_history
+
+
 if __name__ == "__main__":
     unittest.main()

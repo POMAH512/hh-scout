@@ -470,14 +470,17 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
         hh_status = hs.negotiation_state(topic)
         archived = vid in archived_now
         has_reply = last_other is not None
+        reply_checked = bool(chat_ok.get(cid, False)) if cid else True
         out["status_rows"].append({
             "vid": vid, "title": title, "company": company, "vacancy": vacancy,
             "topic": topic,
             "status": hh_status,
             "status_label": hs.negotiation_display_status(
-                topic, archived, has_reply=has_reply),
+                topic, archived, has_reply=has_reply,
+                reply_checked=reply_checked),
             "archived": archived,
             "has_reply": has_reply,
+            "reply_checked": reply_checked,
             "last_reply": last_reply,
         })
         if isinstance(chat, dict):
@@ -954,6 +957,7 @@ def run_locked(trigger="scheduled", dry_run=False):
     search_ids = set()
     rec_ids = set()
     next_markers = {}
+    next_archived = None
 
     cookie = None
     try:
@@ -982,7 +986,7 @@ def run_locked(trigger="scheduled", dry_run=False):
             next_markers = neg["new_chat_markers"]
             chat_ok = neg["chat_ok"]
             if isinstance(neg.get("archived_vacancies"), dict):
-                next_state["archived_vacancies"] = neg["archived_vacancies"]
+                next_archived = neg["archived_vacancies"]
             if neg["next_history"] is not None:
                 next_history = neg["next_history"]
     # 2. Обычный поиск (публичный сайт)
@@ -1031,6 +1035,8 @@ def run_locked(trigger="scheduled", dry_run=False):
         ai_skip_reason = "нет cookie сессии HH; запрос резюме не выполнялся"
     # --- новое состояние ---
     next_state = copy.deepcopy(state)
+    if next_archived is not None:
+        next_state["archived_vacancies"] = next_archived
     alerts = []
     now_full = now_local().strftime("%Y-%m-%d %H:%M:%S")
     if block_error is not None:

@@ -1154,10 +1154,11 @@ def negotiation_state(t):
     return state or "—"
 
 
-def negotiation_display_status(topic, archived=False, has_reply=False):
+def negotiation_display_status(topic, archived=False, has_reply=False, reply_checked=True):
     """Подпись статуса для таблицы: «Архив без ответа» — только ожидающим без ответа."""
     label = negotiation_state(topic)
-    if archived and label == "В рассмотрении (ждём ответа)" and not has_reply:
+    if (archived and label == "В рассмотрении (ждём ответа)"
+            and not has_reply and reply_checked):
         return "Архив без ответа"
     return label
 

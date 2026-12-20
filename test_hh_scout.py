@@ -651,6 +651,9 @@ class VacancyArchiveTests(unittest.TestCase):
                                                       has_reply=True),
                          "В рассмотрении (ждём ответа)")
         self.assertEqual(h.negotiation_display_status(
+            {"lastState": "RESPONSE"}, True, has_reply=False, reply_checked=False),
+            "В рассмотрении (ждём ответа)")
+        self.assertEqual(h.negotiation_display_status(
             {"lastState": "DISCARD", "discardReason": "DISCARD_BY_EMPLOYER"}, True),
             "Отказ работодателя")
         self.assertEqual(h.negotiation_display_status({"lastState": "RESPONSE"}, False),

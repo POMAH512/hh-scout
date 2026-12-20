@@ -636,10 +636,91 @@ class ArchiveCheckTests(DailyBase):
                          {"10": "2026-12-19 21:00"})
         row = out["status_rows"][0]
         self.assertTrue(row["archived"])
+        self.assertTrue(row["reply_checked"])
         self.assertEqual(row["status"], "В рассмотрении (ждём ответа)")
         self.assertEqual(row["status_label"], "В рассмотрении (ждём ответа)")
         self.assertNotEqual(row["status_label"], "Архив без ответа")
         self.assertTrue(any(m["vid"] == "10" for m in out["new_messages"]))
+
+    def test_unverified_chat_does_not_mark_without_reply(self):
+        state_data = {"applicantNegotiations": {"topicList": [
+            {"id": 1, "vacancyId": 10, "chatId": 100,
+             "creationTime": "2026-12-19T10:00:00+03:00",
+             "lastState": "RESPONSE", "discardReason": None,
+             "lastModified": "2026-12-19T10:00:00+03:00"},
+        ]}, "vacanciesShort": {"vacanciesList": [
+            {"vacancyId": 10, "name": "Python-разработчик",
+             "company": {"name": "ООО Пример"}},
+        ]}}
+
+        class BrokenChatSite:
+            def fetch(self, url, cookie=None):
+                return "RAW"
+
+            def state(self, raw):
+                return state_data
+
+        prev_state = {"last_seen_message_ids": {},
+                      "last_status_sync_at": "2026-12-20 12:30:00",
+                      "archived_vacancies": {}}
+        with mock.patch.object(hd.hs, "fetch_chat_data",
+                               side_effect=hd.hs.APIError(500)), \
+                mock.patch.object(hd.hs, "vacancy_archived", return_value=True):
+            out = hd.collect_negotiations(BrokenChatSite(), "sid=1", prev_state,
+                                          datetime(2026, 12, 20, 13, 0))
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["archived_vacancies"],
+                         {"10": "2026-12-20 13:00"})
+        row = out["status_rows"][0]
+        self.assertTrue(row["archived"])
+        self.assertFalse(row["reply_checked"])
+        self.assertEqual(row["status"], "В рассмотрении (ждём ответа)")
+        self.assertEqual(row["status_label"], "В рассмотрении (ждём ответа)")
+        self.assertTrue(out["errors"])
+
+    def test_full_run_success_with_archived_vacancies(self):
+        hd.CONFIG_PATH.write_text(json.dumps({"resume_id": "abc"}), encoding="utf-8")
+        vac = make_vacancy("99")
+        neg = {
+            "ok": True, "block_error": None, "session_error": None, "errors": [],
+            "topics": [], "vacancies": {}, "chats": {}, "applied": set(),
+            "status_rows": [{
+                "vid": "10", "title": "Python-разработчик",
+                "company": "ООО Пример", "vacancy": {}, "topic": {},
+                "status": "В рассмотрении (ждём ответа)",
+                "status_label": "Архив без ответа",
+                "archived": True, "has_reply": False, "reply_checked": True,
+                "last_reply": "ответа пока нет",
+            }],
+            "status_changes": [{
+                "time": "2026-12-20 14:00", "vid": "10",
+                "title": "Python-разработчик", "company": "ООО Пример",
+                "status": "Вакансия в архиве", "code": "ARCHIVED",
+            }],
+            "new_messages": [], "new_chat_markers": {}, "chat_ok": {},
+            "next_history": {"topics": {}},
+            "archived_vacancies": {"10": "2026-12-20 14:00"},
+            "newly_archived": ["10"], "restored_archived": [],
+        }
+        search = {"vacancies": [vac], "ids": {"99"}, "errors": [],
+                  "block_error": None, "session_error": None}
+        recs = {"vacancies": [], "ids": set(), "errors": [],
+                "block_error": None, "session_error": None}
+        with mock.patch.object(hd.hs, "session_cookie", return_value="sid=1"), \
+                mock.patch.object(hd, "collect_negotiations", return_value=neg), \
+                mock.patch.object(hd, "collect_search", return_value=search), \
+                mock.patch.object(hd, "collect_recommendations", return_value=recs), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = hd.run_locked(trigger="scheduled", dry_run=False)
+        self.assertEqual(code, 0)
+        st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
+        self.assertEqual(st["archived_vacancies"], {"10": "2026-12-20 14:00"})
+        docs = [json.loads(p.read_text(encoding="utf-8"))
+                for p in self.to_bot.glob("msg-*.json")]
+        docs = [p for p in docs if p.get("type") == "document"]
+        self.assertEqual(len(docs), 1)
+        self.assertIn("| Архив без ответа | архив |", docs[0]["text"])
+        self.assertIn("Вакансия в архиве", docs[0]["text"])
 
     def test_archive_checks_skipped_after_chat_block(self):
         state_data = {"applicantNegotiations": {"topicList": [

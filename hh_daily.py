@@ -276,6 +276,17 @@ def _msg_id(message):
         return None
 
 
+def _is_service_message(message):
+    """Служебное событие чата HH без текста и кнопок (вход/выход участника и т.п.)."""
+    text = str(message.get("text") or "").strip()
+    buttons = (message.get("actions") or {}).get("text_buttons") or []
+    if text or buttons:
+        return False
+    msg_type = str(message.get("type") or "").upper()
+    return (message.get("hasContent") is False
+            or msg_type in ("PARTICIPANT_JOINED", "PARTICIPANT_LEFT"))
+
+
 def history_applied_ids(history):
     ids = set()
     for entry in (history.get("topics") or {}).values():
@@ -468,8 +479,11 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
         current = chat.get("currentParticipantId") if isinstance(chat, dict) else None
         last_other = None
         for message in messages:
-            if str(message.get("participantId")) != str(current):
-                last_other = message
+            if str(message.get("participantId")) == str(current):
+                continue
+            if _is_service_message(message):
+                continue
+            last_other = message
         if isinstance(chat, dict):
             if last_other:
                 author = (last_other.get("participantDisplay") or {}).get("name") or "Работодатель"
@@ -516,13 +530,9 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
                     continue
                 buttons = (message.get("actions") or {}).get("text_buttons") or []
                 text = str(message.get("text") or "").strip()
-                msg_type = str(message.get("type") or "").upper()
                 # Служебные события чата (вход/выход участника и т.п.) без текста
                 # и кнопок не показываем как сообщения, но id маркера учитываем.
-                if (not text and not buttons
-                        and (message.get("hasContent") is False
-                             or msg_type in ("PARTICIPANT_JOINED",
-                                             "PARTICIPANT_LEFT"))):
+                if _is_service_message(message):
                     continue
                 out["new_messages"].append({
                     "id": mid,

@@ -848,6 +848,52 @@ class ArchiveCheckTests(DailyBase):
         self.assertEqual([m["id"] for m in out["new_messages"]], [3])
         self.assertEqual(out["new_messages"][0]["text"], "Новое сообщение")
         self.assertEqual(out["new_chat_markers"]["100"], 5)
+        row = out["status_rows"][0]
+        self.assertTrue(row["has_reply"])
+        self.assertIn("Новое сообщение", row["last_reply"])
+
+    def test_service_event_not_counted_as_employer_reply(self):
+        state_data = {"applicantNegotiations": {"topicList": [
+            {"id": 1, "vacancyId": 10, "chatId": 100,
+             "creationTime": "2026-12-19T10:00:00+03:00",
+             "lastState": "RESPONSE", "discardReason": None,
+             "lastModified": "2026-12-19T10:00:00+03:00"},
+        ]}, "vacanciesShort": {"vacanciesList": [
+            {"vacancyId": 10, "name": "Python-разработчик",
+             "company": {"name": "ООО Пример"}},
+        ]}}
+
+        class FakeSite:
+            def fetch(self, url, cookie=None):
+                return "RAW"
+
+            def state(self, raw):
+                return state_data
+
+        chat_data = {"chat": {"currentParticipantId": "1", "messages": {"items": [
+            {"id": 1, "participantId": "1", "text": "Мой отклик",
+             "creationTime": "2026-12-19T10:00:00+03:00"},
+            {"id": 2, "participantId": "2", "text": "",
+             "type": "PARTICIPANT_JOINED", "hasContent": False,
+             "participantDisplay": {"name": "Анастасия"},
+             "creationTime": "2026-12-21T18:47:49+03:00"},
+        ]}}}
+        prev_state = {"last_seen_message_ids": {},
+                      "last_status_sync_at": "2026-12-21 09:00:00",
+                      "archived_vacancies": {}}
+        with mock.patch.object(hd.hs, "fetch_chat_data", return_value=chat_data), \
+                mock.patch.object(hd.hs, "vacancy_archived", return_value=True):
+            out = hd.collect_negotiations(FakeSite(), "sid=1", prev_state,
+                                          datetime(2026, 12, 21, 21, 0))
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["new_messages"], [])
+        self.assertEqual(out["new_chat_markers"]["100"], 2)
+        row = out["status_rows"][0]
+        self.assertTrue(row["archived"])
+        self.assertTrue(row["reply_checked"])
+        self.assertFalse(row["has_reply"])
+        self.assertEqual(row["last_reply"], "ответа пока нет")
+        self.assertEqual(row["status_label"], "Архив без ответа")
 
     def test_unverified_chat_does_not_mark_without_reply(self):
         state_data = {"applicantNegotiations": {"topicList": [

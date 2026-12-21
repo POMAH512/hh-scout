@@ -154,37 +154,6 @@ def scrub_contacts(text, names=None):
     return text
 
 
-_EXPERIENCE_16_PATTERNS = (
-    (re.compile(r"(?i)\b(?:более(?:\s+чем)?|свыше)\s+16[\s\-‑]*летним\s+опытом\b"),
-     "большим опытом"),
-    (re.compile(r"(?i)\b16[\s\-‑]*летним\s+опытом\b"), "большим опытом"),
-    (re.compile(r"(?i)\b16[\s\-‑]*летний\s+опыт\b"), "большой опыт"),
-    (re.compile(r"(?i)\b(?:более(?:\s+чем)?|свыше)\s+16[\s\-‑]*(?:лет|года|год)\s+опыта\b"),
-     "большой опыт"),
-    (re.compile(r"(?i)\b16\+?\s*(?:лет|года|год)\s+опыта\b"), "большой опыт"),
-    (re.compile(r"(?i)\b16[\s\-‑]*(?:лет|года|год)\s+опыта\b"), "большой опыт"),
-    (re.compile(r"(?i)\b16\s+лет\s+и\s+\d+\s+[а-яё]+\b"), "большой опыт"),
-    (re.compile(r"(?i)\b(?:более(?:\s+чем)?|свыше)\s+16\s+лет\s+работал(?:а|и)?\b"),
-     "большой опыт работы"),
-    (re.compile(r"(?i)\b(?:более(?:\s+чем)?|свыше)\s+16\s+лет\s+занимал(?:ся|ась)\b"),
-     "большой опыт: занимался"),
-    (re.compile(r"(?i)\b16\s+лет\s+работал(?:а|и)?\b"), "большой опыт работы"),
-    (re.compile(r"(?i)\b16\s+лет\s+занимал(?:ся|ась)\b"), "большой опыт: занимался"),
-    (re.compile(r"(?i)\b(?:более(?:\s+чем)?|свыше)\s+16[\s\-‑]*(?:лет|года|год|годами)\b"),
-     "большой опыт"),
-    (re.compile(r"(?i)\b16\+?\s*(?:лет|года|год|годами)\b"), "большой опыт"),
-    (re.compile(r"(?i)\b16[\s\-‑]*летним\b"), "большим"),
-)
-
-
-def soften_experience_text(text):
-    """Заменить указание «16 лет» на формулировку «большой опыт» (для ИИ и резюме)."""
-    value = str(text or "")
-    for pattern, replacement in _EXPERIENCE_16_PATTERNS:
-        value = pattern.sub(replacement, value)
-    return value
-
-
 def clean_profile_text(text, names=None):
     text = _one_line(text)
     for _ in range(3):
@@ -193,7 +162,6 @@ def clean_profile_text(text, names=None):
             break
         text = new
     text = scrub_contacts(text, names=names)
-    text = soften_experience_text(text)
     return text.strip(" -—")
 
 

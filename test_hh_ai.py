@@ -195,31 +195,6 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(profile["education"], ["Вуз"])
         self.assertNotIn("test@example.com", profile["about"])
 
-    def test_experience_years_rewritten_to_big_experience(self):
-        cases = (
-            ("Инженер с более чем 16-летним опытом внедрения", "большим опытом"),
-            ("У меня более 16 лет опыта внедрения", "большой опыт"),
-            ("16+ лет опыта внедрения", "большой опыт"),
-            ('ЗАО "Пример" 16 лет и 4 месяца Инженер', "большой опыт"),
-            ("До этого 16 лет занимался интеграцией", "большой опыт"),
-            ("До этого 16 лет работал инженером", "большой опыт работы"),
-            ("16 лет в ЗАО", "большой опыт"),
-        )
-        for src, expected in cases:
-            out = hr.soften_experience_text(src)
-            self.assertNotIn("16", out, src)
-            self.assertIn("больш", out, src)
-            self.assertIn("опыт", out, src)
-            self.assertIn(expected, out, src)
-        raw = {"title": "Инженер",
-               "about": "Инженер с более чем 16-летним опытом внедрения.",
-               "experience": ['ЗАО "Пример" 16 лет и 4 месяца Инженер-электроник'],
-               "education": "Вуз", "skills": ["Python"]}
-        profile = hr.normalize_resume_profile(raw)
-        blob = json.dumps(profile, ensure_ascii=False)
-        self.assertNotIn("16", blob)
-        self.assertIn("больш", blob)
-
     def test_known_names_and_pii_scrub(self):
         names = hr.known_names_from_states(resume_state())
         self.assertIn("Иванов", names)
@@ -471,24 +446,9 @@ class ModelResponseTests(unittest.TestCase):
             ai.parse_model_response(content, {"1", "2"}, diagnostics=diag)
         self.assertTrue(diag)
 
-    def test_parse_response_softens_experience_years(self):
-        content = json.dumps({"recommendations": [{
-            "vacancy_id": "10", "category": "recommend",
-            "why_fit": "Опыт: 16 лет в ЗАО «Пример»",
-            "gaps": "—", "risks": "—",
-            "questions": ["У вас 16 лет опыта?"],
-            "cover_letter": "До этого 16 лет занимался интеграцией.",
-        }]}, ensure_ascii=False)
-        parsed = ai.parse_model_response(content, {"10"})
-        blob = json.dumps(parsed, ensure_ascii=False)
-        self.assertNotIn("16 лет", blob)
-        self.assertIn("большой опыт", blob)
-        self.assertIn("большой опыт", parsed["10"]["why_fit"])
-        self.assertIn("большой опыт", parsed["10"]["cover_letter"])
-
     def test_system_prompt_requests_big_experience(self):
         self.assertIn("большой опыт", ai.SYSTEM_PROMPT)
-        self.assertIn("16 лет", ai.SYSTEM_PROMPT)  # как запрещённый пример
+        self.assertNotIn("16 лет", ai.SYSTEM_PROMPT)
 
 
 class AnalyzeTests(unittest.TestCase):
@@ -755,15 +715,6 @@ class RenderTests(unittest.TestCase):
         applied_block = text.split("### Отклик уже отправлен", 1)[1]
         self.assertIn("https://hh.ru/vacancy/990000001", applied_block)
         self.assertIn("https://hh.ru/vacancy/990000002", applied_block)
-
-    def test_render_softens_cached_experience_years(self):
-        result = self._base_result()
-        result["recommendations"][0]["why_fit"] = "Есть 16 лет в ЗАО «Пример»"
-        result["recommendations"][0]["cover_letter"] = (
-            "До этого 16 лет занимался интеграцией.")
-        text = ai.render_section(result, make_config())
-        self.assertNotIn("16 лет", text)
-        self.assertIn("большой опыт", text)
 
 
 class AppendAndConfigTests(unittest.TestCase):

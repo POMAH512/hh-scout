@@ -65,8 +65,8 @@ SYSTEM_PROMPT = """Ты — карьерный аналитик. Ты помог
    опыт, технологии, стаж или достижения, которых нет в resume JSON; конкретные
    инструменты и навыки указывай как подтверждённые только если они есть в
    резюме, иначе относи их к недостающим компетенциям.
-   Точный суммарный стаж в годах не указывай (никаких «16 лет», «16+ лет», «более 16 лет»,
-   «16-летний»); вместо этого пиши «большой опыт» / «с большим опытом».
+   Точный суммарный стаж в годах не указывай; вместо этого пиши «большой опыт» /
+   «с большим опытом».
 9. Географические данные бери только из полей city, office_address, metro_stations.
    Не придумывай адрес, станции метро, расстояние или время в пути; если поле пустое —
    считай, что данных нет. Не оценивай удобство дороги/время в пути без достаточных данных.
@@ -634,15 +634,12 @@ def parse_model_response(content, known_ids, diagnostics=None):
         out[vid] = {
             "vacancy_id": vid,
             "category": category,
-            "why_fit": hr.soften_experience_text(
-                _model_text(item.get("why_fit") or item.get("why"))),
-            "gaps": hr.soften_experience_text(
-                _model_text(item.get("gaps") or item.get("missing"))),
-            "risks": hr.soften_experience_text(_model_text(item.get("risks"))),
-            "questions": [hr.soften_experience_text(q) for q in _questions_list(
-                item.get("questions") or item.get("questions_to_employer"))],
-            "cover_letter": hr.soften_experience_text(
-                _model_letter(item.get("cover_letter") or item.get("letter"))),
+            "why_fit": _model_text(item.get("why_fit") or item.get("why")),
+            "gaps": _model_text(item.get("gaps") or item.get("missing")),
+            "risks": _model_text(item.get("risks")),
+            "questions": _questions_list(item.get("questions")
+                                         or item.get("questions_to_employer")),
+            "cover_letter": _model_letter(item.get("cover_letter") or item.get("letter")),
         }
     skipped = sum(invalid.values())
     if skipped:
@@ -874,15 +871,11 @@ def _render_recommendation_item(index, rec, vacancy):
     lines.append(f"- **Ссылка:** {url or '—'}")
     lines.append(f"- **Зарплата:** {_format_value(vacancy.get('salary'))}")
     lines.append(f"- **Формат:** {_format_value(vacancy.get('work_format'))}")
-    lines.append("- **Почему подходит:** "
-                 + _format_value(hr.soften_experience_text(rec.get("why_fit"))))
-    lines.append("- **Недостающие компетенции:** "
-                 + _format_value(hr.soften_experience_text(rec.get("gaps"))))
-    lines.append("- **Риски:** "
-                 + _format_value(hr.soften_experience_text(rec.get("risks"))))
-    questions = [hr.soften_experience_text(q) for q in (rec.get("questions") or [])]
-    lines.append(_render_questions(questions))
-    letter = hr.soften_experience_text((rec.get("cover_letter") or "").strip())
+    lines.append(f"- **Почему подходит:** {_format_value(rec.get('why_fit'))}")
+    lines.append(f"- **Недостающие компетенции:** {_format_value(rec.get('gaps'))}")
+    lines.append(f"- **Риски:** {_format_value(rec.get('risks'))}")
+    lines.append(_render_questions(rec.get("questions")))
+    letter = (rec.get("cover_letter") or "").strip()
     lines.append("- **Сопроводительное письмо:**")
     lines.append("")
     if letter:

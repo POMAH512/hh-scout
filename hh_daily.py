@@ -942,7 +942,8 @@ def merge_summary_parts(parts):
 
 def build_unified_report(state, parts, started, trigger, partial, errors,
                          session_error, block_error, status_rows, chat_ok,
-                         negotiations_ok, result, content, max_bytes):
+                         negotiations_ok, result, content, max_bytes,
+                         applied_ids=None):
     merged = merge_summary_parts(parts)
     nsearch = len(merged["new_search"])
     nrec = len(merged["new_recs"])
@@ -994,7 +995,13 @@ def build_unified_report(state, parts, started, trigger, partial, errors,
         report_title="HH Scout — накопленная сводка",
         header_lines=header_lines,
         changes_heading="Изменения статусов за период")
-    ai_section = hh_ai.render_cached_section(merged["ai"], merged["new_search"] + merged["new_recs"])
+    applied = {str(x) for x in (applied_ids or []) if str(x)}
+    for row in status_rows or []:
+        if isinstance(row, dict) and row.get("vid"):
+            applied.add(str(row["vid"]))
+    ai_section = hh_ai.render_cached_section(
+        merged["ai"], merged["new_search"] + merged["new_recs"],
+        applied_ids=applied)
     if ai_section:
         text = text.rstrip() + "\n\n" + ai_section.rstrip() + "\n"
     return text
@@ -1358,7 +1365,7 @@ def run_locked(trigger="scheduled", dry_run=False):
             return build_unified_report(
                 state, parts, started, trigger, partial, result["errors"],
                 session_error, block_error, status_rows, chat_ok, negotiations_ok,
-                result, content, SUMMARY_MAX_BYTES)
+                result, content, SUMMARY_MAX_BYTES, applied)
 
         window = hh_summary.render_window(
             summary_work, SUMMARY_DIR, max_bytes=SUMMARY_MAX_BYTES,

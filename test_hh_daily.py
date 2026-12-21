@@ -531,6 +531,67 @@ class CumulativeSummaryTests(DailyBase):
         self.assertIn("why-10", p3[0]["text"])
         self.assertIn("why-20", p3[0]["text"])
 
+    def _status_row(self, vid, title="Инженер автоматизации"):
+        return {
+            "vid": vid, "title": title, "company": "ООО Ромашка",
+            "vacancy": {"name": title, "company": {"name": "ООО Ромашка"}},
+            "topic": {"creationTime": "2026-12-20T10:00:00+03:00"},
+            "status": "RESPONSE",
+            "status_label": "Отклик отправлен / в рассмотрении",
+            "archived": False, "has_reply": False, "reply_checked": True,
+            "last_reply": "ответа пока нет",
+        }
+
+    def test_applied_recommendation_marked_and_not_reoffered(self):
+        calls = []
+
+        def fake_analyze(vacancies, **kwargs):
+            ids = [str(v.get("id") or "") for v in vacancies]
+            calls.append(ids)
+            recs = [{
+                "vacancy_id": vid, "category": "recommend",
+                "why_fit": f"why-{vid}", "gaps": "gaps", "risks": "risks",
+                "questions": ["q1"], "cover_letter": f"letter-{vid}",
+            } for vid in ids]
+            return {
+                "enabled": True, "provider": "p", "model": "m",
+                "status": "analyzed", "reason": None,
+                "total": len(ids), "analyzed": len(ids),
+                "recommendations": recs, "notes": [], "diagnostics": [],
+                "errors": [],
+            }
+
+        with mock.patch.object(hd.hh_ai, "enabled", return_value=True), \
+                mock.patch.object(hd.hh_ai, "analyze_report_part",
+                                  side_effect=fake_analyze):
+            self._run("scheduled", ("10",))
+            neg = self._neg_empty()
+            neg.update({"applied": {"10"},
+                        "status_rows": [self._status_row("10")]})
+            p2 = self._run("scheduled", ("20",), neg=neg)
+            neg_all = self._neg_empty()
+            neg_all.update({"applied": {"10", "20"},
+                            "status_rows": [self._status_row("10"),
+                                            self._status_row("20")]})
+            p3 = self._run("scheduled", (), neg=neg_all)
+        self.assertEqual(calls, [["10"], ["20"]])
+        text = p2[0]["text"]
+        self.assertEqual(text.count("## Рекомендации ИИ"), 1)
+        self.assertIn("Отклик уже отправлен", text)
+        self.assertNotIn("why-10", text)
+        self.assertNotIn("letter-10", text)
+        self.assertIn("why-20", text)
+        self.assertIn("letter-20", text)
+        applied_block = text.split("### Отклик уже отправлен", 1)[1]
+        self.assertIn("https://hh.ru/vacancy/10", applied_block)
+        self.assertNotIn("why-10", applied_block)
+        text3 = p3[0]["text"]
+        self.assertIn("Новых активных рекомендаций нет", text3)
+        self.assertNotIn("letter-10", text3)
+        self.assertNotIn("letter-20", text3)
+        self.assertNotIn("why-20", text3)
+        self.assertNotIn("Подходящих вакансий не найдено", text3)
+
     def test_unified_document_dedups_status_changes_and_messages(self):
         def msg(mid, text):
             return {"id": mid, "time": f"2026-12-20 10:0{mid}",

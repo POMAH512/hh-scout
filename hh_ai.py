@@ -65,6 +65,8 @@ SYSTEM_PROMPT = """Ты — карьерный аналитик. Ты помог
    опыт, технологии, стаж или достижения, которых нет в resume JSON; конкретные
    инструменты и навыки указывай как подтверждённые только если они есть в
    резюме, иначе относи их к недостающим компетенциям.
+   Точный суммарный стаж в годах не указывай (никаких «16 лет», «16+ лет», «более 16 лет»,
+   «16-летний»); вместо этого пиши «большой опыт» / «с большим опытом».
 9. Географические данные бери только из полей city, office_address, metro_stations.
    Не придумывай адрес, станции метро, расстояние или время в пути; если поле пустое —
    считай, что данных нет. Не оценивай удобство дороги/время в пути без достаточных данных.
@@ -632,12 +634,15 @@ def parse_model_response(content, known_ids, diagnostics=None):
         out[vid] = {
             "vacancy_id": vid,
             "category": category,
-            "why_fit": _model_text(item.get("why_fit") or item.get("why")),
-            "gaps": _model_text(item.get("gaps") or item.get("missing")),
-            "risks": _model_text(item.get("risks")),
-            "questions": _questions_list(item.get("questions")
-                                         or item.get("questions_to_employer")),
-            "cover_letter": _model_letter(item.get("cover_letter") or item.get("letter")),
+            "why_fit": hr.soften_experience_text(
+                _model_text(item.get("why_fit") or item.get("why"))),
+            "gaps": hr.soften_experience_text(
+                _model_text(item.get("gaps") or item.get("missing"))),
+            "risks": hr.soften_experience_text(_model_text(item.get("risks"))),
+            "questions": [hr.soften_experience_text(q) for q in _questions_list(
+                item.get("questions") or item.get("questions_to_employer"))],
+            "cover_letter": hr.soften_experience_text(
+                _model_letter(item.get("cover_letter") or item.get("letter"))),
         }
     skipped = sum(invalid.values())
     if skipped:
@@ -869,11 +874,15 @@ def _render_recommendation_item(index, rec, vacancy):
     lines.append(f"- **Ссылка:** {url or '—'}")
     lines.append(f"- **Зарплата:** {_format_value(vacancy.get('salary'))}")
     lines.append(f"- **Формат:** {_format_value(vacancy.get('work_format'))}")
-    lines.append(f"- **Почему подходит:** {_format_value(rec.get('why_fit'))}")
-    lines.append(f"- **Недостающие компетенции:** {_format_value(rec.get('gaps'))}")
-    lines.append(f"- **Риски:** {_format_value(rec.get('risks'))}")
-    lines.append(_render_questions(rec.get("questions")))
-    letter = (rec.get("cover_letter") or "").strip()
+    lines.append("- **Почему подходит:** "
+                 + _format_value(hr.soften_experience_text(rec.get("why_fit"))))
+    lines.append("- **Недостающие компетенции:** "
+                 + _format_value(hr.soften_experience_text(rec.get("gaps"))))
+    lines.append("- **Риски:** "
+                 + _format_value(hr.soften_experience_text(rec.get("risks"))))
+    questions = [hr.soften_experience_text(q) for q in (rec.get("questions") or [])]
+    lines.append(_render_questions(questions))
+    letter = hr.soften_experience_text((rec.get("cover_letter") or "").strip())
     lines.append("- **Сопроводительное письмо:**")
     lines.append("")
     if letter:
@@ -888,13 +897,24 @@ def _format_value(value):
     return _one_line(value) or "—"
 
 
-def render_section(result, cfg):
-    """Сформировать Markdown-раздел «Рекомендации ИИ» для отчёта."""
+def render_section(result, cfg, applied_ids=None):
+    """Сформировать Markdown-раздел «Рекомендации ИИ» для отчёта.
+
+    Рекомендации с уже отправленным откликом (applied_ids) не предлагаются
+    повторно: они показываются компактным списком с пометкой «Отклик уже отправлен».
+    """
     total = int(result.get("total") or 0)
     if total == 0:
         return "## Рекомендации ИИ\n\nНовых вакансий для ИИ-анализа в этом прогоне нет."
     analyzed = int(result.get("analyzed") or 0)
     recs = result.get("recommendations") or []
+    applied = {str(x) for x in (applied_ids or []) if str(x)}
+    active_recs, applied_recs = [], []
+    for rec in recs:
+        if str(rec.get("vacancy_id") or "") in applied:
+            applied_recs.append(rec)
+        else:
+            active_recs.append(rec)
     errors = result.get("errors") or []
     notes = result.get("notes") or []
     diagnostics = result.get("diagnostics") or []
@@ -909,7 +929,8 @@ def render_section(result, cfg):
         lines.append("- ⚠️ **Ошибка ИИ-анализа:** "
                      + "; ".join(_one_line(e) for e in errors if e))
     lines.append("")
-    if not recs:
+    vacancies = result.get("vacancies") or {}
+    if not active_recs and not applied_recs:
         if errors and analyzed == 0:
             lines.append("ИИ-анализ не выполнен; основной отчёт сформирован без рекомендаций ИИ.")
         else:
@@ -918,13 +939,12 @@ def render_section(result, cfg):
                 text += f" Проанализировано {analyzed} из {total} вакансий."
             lines.append(text)
         return "\n".join(lines).rstrip()
-    vacancies = result.get("vacancies") or {}
     groups = (
         ("recommend", "Рекомендовано"),
         ("clarify", "Требуют уточнения условий и характера работы"),
     )
     for category, heading in groups:
-        items = [r for r in recs if r.get("category") == category]
+        items = [r for r in active_recs if r.get("category") == category]
         if not items:
             continue
         lines.append(f"### {heading}")
@@ -933,6 +953,16 @@ def render_section(result, cfg):
             vacancy = vacancies.get(rec.get("vacancy_id")) or {}
             lines.append(_render_recommendation_item(idx, rec, vacancy))
             lines.append("")
+    if applied_recs:
+        if not active_recs:
+            lines.append("Новых активных рекомендаций нет: отклик по ним уже отправлен.")
+            lines.append("")
+        lines.append("### Отклик уже отправлен")
+        lines.append("")
+        for rec in applied_recs:
+            vacancy = vacancies.get(rec.get("vacancy_id")) or {}
+            lines.append(_render_applied_item(rec, vacancy))
+        lines.append("")
     return "\n".join(lines).rstrip()
 
 
@@ -950,6 +980,19 @@ def skipped_section(reason, cfg=None):
     return ("## Рекомендации ИИ\n\n"
             f"⏸️ ИИ-анализ пропущен{label}: {reason}. "
             "Основной отчёт сформирован без рекомендаций ИИ.")
+
+
+def _render_applied_item(rec, vacancy):
+    vid = str(rec.get("vacancy_id") or "")
+    vacancy = vacancy if isinstance(vacancy, dict) else {}
+    title = _one_line(vacancy.get("title")) or f"Вакансия {vid}"
+    employer = _one_line(vacancy.get("employer"))
+    url = _one_line(vacancy.get("url")) or (
+        f"https://hh.ru/vacancy/{vid}" if vid else "")
+    link = f"[{title}]({url})" if url else title
+    company = f" — {employer}" if employer else ""
+    return (f"- ✅ {link}{company} — отклик уже отправлен, "
+            "повторно не предлагается.")
 
 
 def analyze_report_part(vacancies, config=None, resume=None, chat_fn=None,
@@ -1050,7 +1093,7 @@ def render_ai_part(part, vacancies, config=None):
     return render_section(result, cfg)
 
 
-def render_cached_section(parts, vacancies):
+def render_cached_section(parts, vacancies, applied_ids=None):
     """Один общий раздел «Рекомендации ИИ» по всем накопленным порциям."""
     active = [p for p in (parts or [])
               if isinstance(p, dict) and p.get("enabled")]
@@ -1106,7 +1149,7 @@ def render_cached_section(parts, vacancies):
         "diagnostics": diagnostics,
         "model_label": ", ".join(labels),
     }
-    return render_section(result, _part_config(active[-1]))
+    return render_section(result, _part_config(active[-1]), applied_ids=applied_ids)
 
 
 def append_to_report(report_text, vacancies, config=None, resume=None,

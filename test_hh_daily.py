@@ -801,6 +801,54 @@ class ArchiveCheckTests(DailyBase):
         self.assertNotEqual(row["status_label"], "Архив без ответа")
         self.assertTrue(any(m["vid"] == "10" for m in out["new_messages"]))
 
+    def test_service_chat_events_skipped_but_marker_updated(self):
+        state_data = {"applicantNegotiations": {"topicList": [
+            {"id": 1, "vacancyId": 10, "chatId": 100,
+             "creationTime": "2026-12-19T10:00:00+03:00",
+             "lastState": "RESPONSE", "discardReason": None,
+             "lastModified": "2026-12-19T10:00:00+03:00"},
+        ]}, "vacanciesShort": {"vacanciesList": [
+            {"vacancyId": 10, "name": "Python-разработчик",
+             "company": {"name": "ООО Пример"}},
+        ]}}
+
+        class FakeSite:
+            def fetch(self, url, cookie=None):
+                return "RAW"
+
+            def state(self, raw):
+                return state_data
+
+        chat_data = {"chat": {"currentParticipantId": "1", "messages": {"items": [
+            {"id": 1, "participantId": "1", "text": "Мой отклик",
+             "creationTime": "2026-12-19T10:00:00+03:00"},
+            {"id": 2, "participantId": "2", "text": "Старое сообщение",
+             "participantDisplay": {"name": "Анастасия"},
+             "creationTime": "2026-12-19T11:00:00+03:00"},
+            {"id": 3, "participantId": "2", "text": "Новое сообщение",
+             "participantDisplay": {"name": "Анастасия"},
+             "creationTime": "2026-12-21T19:00:00+03:00"},
+            {"id": 4, "participantId": "2", "text": "",
+             "type": "PARTICIPANT_JOINED", "hasContent": False,
+             "participantDisplay": {"name": "Анастасия"},
+             "creationTime": "2026-12-21T18:47:49+03:00"},
+            {"id": 5, "participantId": "2", "text": "",
+             "type": "PARTICIPANT_LEFT", "hasContent": False,
+             "participantDisplay": {"name": "Анастасия"},
+             "creationTime": "2026-12-21T18:47:49+03:00"},
+        ]}}}
+        prev_state = {"last_seen_message_ids": {"100": 2},
+                      "last_status_sync_at": "2026-12-21 09:00:00",
+                      "archived_vacancies": {}}
+        with mock.patch.object(hd.hs, "fetch_chat_data", return_value=chat_data), \
+                mock.patch.object(hd.hs, "vacancy_archived", return_value=False):
+            out = hd.collect_negotiations(FakeSite(), "sid=1", prev_state,
+                                          datetime(2026, 12, 21, 21, 0))
+        self.assertTrue(out["ok"])
+        self.assertEqual([m["id"] for m in out["new_messages"]], [3])
+        self.assertEqual(out["new_messages"][0]["text"], "Новое сообщение")
+        self.assertEqual(out["new_chat_markers"]["100"], 5)
+
     def test_unverified_chat_does_not_mark_without_reply(self):
         state_data = {"applicantNegotiations": {"topicList": [
             {"id": 1, "vacancyId": 10, "chatId": 100,

@@ -515,11 +515,20 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
                 if marker_val is not None and (mid is None or mid <= marker_val):
                     continue
                 buttons = (message.get("actions") or {}).get("text_buttons") or []
+                text = str(message.get("text") or "").strip()
+                msg_type = str(message.get("type") or "").upper()
+                # Служебные события чата (вход/выход участника и т.п.) без текста
+                # и кнопок не показываем как сообщения, но id маркера учитываем.
+                if (not text and not buttons
+                        and (message.get("hasContent") is False
+                             or msg_type in ("PARTICIPANT_JOINED",
+                                             "PARTICIPANT_LEFT"))):
+                    continue
                 out["new_messages"].append({
                     "id": mid,
                     "time": hs.fmt_dt(message.get("creationTime")),
                     "author": hs.negotiation_author(message, current),
-                    "text": str(message.get("text") or "").strip(),
+                    "text": text,
                     "buttons": [str(b.get("text")) for b in buttons if b.get("text")],
                     "vid": vid, "title": title, "company": company,
                 })

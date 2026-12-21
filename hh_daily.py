@@ -402,6 +402,21 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
         vid = str(topic.get("vacancyId") or "")
         if vid.isdigit() and vid not in check_vids:
             check_vids.append(vid)
+    # Топик мог пропасть из topicList HH (например, вакансия ушла в архив):
+    # сохраняем его из истории, чтобы строка не исчезала из таблицы молча.
+    current_vids = set(check_vids)
+    history_snapshot = load_history()
+    missing_history = []
+    for key, entry in (history_snapshot.get("topics") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        vid = str(entry.get("vacancy_id") or "")
+        if not vid.isdigit() or vid in current_vids:
+            continue
+        missing_history.append((str(key), vid, entry))
+    for _key, vid, _entry in missing_history:
+        if vid not in check_vids:
+            check_vids.append(vid)
     if out.get("block_error") is None and not out.get("session_error"):
         for vid in check_vids:
             try:
@@ -510,6 +525,41 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
                 })
             if ids:
                 out["new_chat_markers"][cid] = max(ids)
+    for key, vid, entry in missing_history:
+        events = [event for event in (entry.get("events") or [])
+                  if isinstance(event, dict)]
+        last_event = {}
+        for event in reversed(events):
+            if event.get("code") != "ARCHIVED":
+                last_event = event
+                break
+        code = str(last_event.get("code") or "")
+        pseudo_topic = {"lastState": "", "discardReason": None}
+        if code.startswith("DISCARD:"):
+            pseudo_topic["lastState"] = "DISCARD"
+            pseudo_topic["discardReason"] = code.split(":", 1)[1] or None
+        elif code:
+            pseudo_topic["lastState"] = code
+        first_time = events[0].get("time") if events else ""
+        vacancy = vacancies.get(vid) or {}
+        title = entry.get("title") or vacancy.get("name") or "Вакансия"
+        company = (entry.get("company")
+                   or ((vacancy.get("company") or {}).get("name")) or "—")
+        archived = vid in archived_now
+        note = ("⚠️ отклик отсутствует в списке HH (вакансия в архиве)"
+                if archived else "⚠️ отклик отсутствует в списке HH")
+        out["applied"].add(vid)
+        out["status_rows"].append({
+            "vid": vid, "title": title, "company": company, "vacancy": vacancy,
+            "topic": {"creationTime": first_time},
+            "status": hs.negotiation_state(pseudo_topic),
+            "status_label": hs.negotiation_display_status(
+                pseudo_topic, archived, has_reply=False, reply_checked=False),
+            "archived": archived,
+            "has_reply": False,
+            "reply_checked": False,
+            "last_reply": note,
+        })
     bundle = {
         "fetched_at": now_naive_dt.strftime("%Y-%m-%d %H:%M"),
         "topics": topics, "vacancies": vacancies, "chats": chats,

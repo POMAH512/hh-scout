@@ -837,6 +837,74 @@ class ArchiveCheckTests(DailyBase):
         self.assertEqual(row["status_label"], "В рассмотрении (ждём ответа)")
         self.assertTrue(out["errors"])
 
+    def test_missing_history_topic_kept_and_marked_archived(self):
+        state_data = {"applicantNegotiations": {"topicList": [
+            {"id": 1, "vacancyId": 10,
+             "creationTime": "2026-12-20T10:00:00+03:00",
+             "lastState": "RESPONSE", "discardReason": None,
+             "lastModified": "2026-12-20T10:00:00+03:00"},
+        ]}, "vacanciesShort": {"vacanciesList": [
+            {"vacancyId": 10, "name": "Python-разработчик",
+             "company": {"name": "ООО Пример"}},
+        ]}}
+
+        class FakeSite:
+            def fetch(self, url, cookie=None):
+                return "RAW"
+
+            def state(self, raw):
+                return state_data
+
+        history = {"topics": {
+            "2": {"topic_id": "2", "vacancy_id": "30",
+                  "title": "AI Automation Engineer", "company": "AYA Group",
+                  "events": [{"time": "2026-12-19 10:00",
+                              "status": "Отклик отправлен / в рассмотрении",
+                              "code": "RESPONSE"}]},
+            "3": {"topic_id": "3", "vacancy_id": "40",
+                  "title": "Инженер", "company": "ООО Второй",
+                  "events": [{"time": "2026-12-19 11:00",
+                              "status": "Отклик отправлен / в рассмотрении",
+                              "code": "RESPONSE"}]},
+        }}
+        hd.HISTORY_PATH.write_text(json.dumps(history, ensure_ascii=False),
+                                   encoding="utf-8")
+        calls = []
+
+        def fake_archived(site, vid, cookie=None):
+            calls.append(str(vid))
+            return str(vid) == "30"
+
+        prev_state = {"last_seen_message_ids": {},
+                      "last_status_sync_at": "2026-12-21 09:00:00",
+                      "archived_vacancies": {}}
+        with mock.patch.object(hd.hs, "vacancy_archived", side_effect=fake_archived):
+            out = hd.collect_negotiations(FakeSite(), "sid=1", prev_state,
+                                          datetime(2026, 12, 21, 15, 0))
+        self.assertTrue(out["ok"])
+        self.assertEqual(calls, ["10", "30", "40"])
+        rows = {r["vid"]: r for r in out["status_rows"]}
+        self.assertEqual(set(rows), {"10", "30", "40"})
+        self.assertEqual(rows["30"]["title"], "AI Automation Engineer")
+        self.assertEqual(rows["30"]["company"], "AYA Group")
+        self.assertTrue(rows["30"]["archived"])
+        self.assertEqual(rows["30"]["status"], "В рассмотрении (ждём ответа)")
+        # чат недоступен (топика нет в списке) -> «Архив без ответа» не ставим
+        self.assertEqual(rows["30"]["status_label"], "В рассмотрении (ждём ответа)")
+        self.assertIn("отсутствует в списке HH", rows["30"]["last_reply"])
+        self.assertFalse(rows["40"]["archived"])
+        self.assertEqual(rows["40"]["status_label"], "В рассмотрении (ждём ответа)")
+        self.assertEqual(out["newly_archived"], ["30"])
+        self.assertEqual(out["archived_vacancies"], {"30": "2026-12-21 15:00"})
+        self.assertTrue({"10", "30", "40"} <= out["applied"])
+        archived_events = [c for c in out["status_changes"]
+                           if c["vid"] == "30" and c["code"] == "ARCHIVED"]
+        self.assertEqual(len(archived_events), 1)
+        self.assertEqual(archived_events[0]["status"], "Вакансия в архиве")
+        self.assertEqual([c for c in out["status_changes"] if c["vid"] == "40"], [])
+        codes = [e["code"] for e in out["next_history"]["topics"]["2"]["events"]]
+        self.assertEqual(codes, ["RESPONSE", "ARCHIVED"])
+
     def test_full_run_success_with_archived_vacancies(self):
         hd.CONFIG_PATH.write_text(json.dumps({"resume_id": "abc"}), encoding="utf-8")
         vac = make_vacancy("99")

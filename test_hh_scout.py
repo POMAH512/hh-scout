@@ -643,6 +643,33 @@ class VacancyArchiveTests(unittest.TestCase):
         self.assertTrue(h.vacancy_archived(self._site(fetch_exc=h.APIError(404)), "10"))
         with self.assertRaises(h.APIError):
             h.vacancy_archived(self._site(fetch_exc=h.APIError(500)), "10")
+        self.assertEqual(
+            h.vacancy_archived(self._site(fetch_exc=h.VacancyForbidden("x")), "10"),
+            "forbidden")
+
+    def test_forbidden_vacancy_page_is_not_global_block(self):
+        import io
+        from unittest import mock
+        from urllib.error import HTTPError
+
+        body = ('<html><div data-qa="role-forbidden-page">'
+                'Вам недоступна эта вакансия. Работодатель ограничил доступ'
+                '</div></html>').encode("utf-8")
+        err = HTTPError("https://hh.ru/vacancy/10", 403, "Forbidden", {},
+                        io.BytesIO(body))
+        with mock.patch.object(h.time, "sleep"), \
+                mock.patch.object(h, "SITE_OPENER") as opener:
+            opener.open.side_effect = err
+            with self.assertRaises(h.VacancyForbidden):
+                h.Site().fetch("https://hh.ru/vacancy/10")
+        err2 = HTTPError("https://hh.ru/search/vacancy", 403, "Forbidden", {},
+                         io.BytesIO(b"<html>blocked</html>"))
+        with mock.patch.object(h.time, "sleep"), \
+                mock.patch.object(h, "SITE_OPENER") as opener:
+            opener.open.side_effect = err2
+            with self.assertRaises(h.ScoutError) as ctx:
+                h.Site().fetch("https://hh.ru/search/vacancy")
+            self.assertNotIsInstance(ctx.exception, h.VacancyForbidden)
 
     def test_negotiation_display_status(self):
         self.assertEqual(h.negotiation_display_status({"lastState": "RESPONSE"}, True),

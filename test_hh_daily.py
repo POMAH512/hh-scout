@@ -180,6 +180,25 @@ class CollectSearchSortingTests(unittest.TestCase):
         self.assertEqual([v["id"] for v in res["vacancies"]],
                          ["105", "103", "101", "102", "104"])
 
+    def test_forbidden_vacancy_skipped_without_error(self):
+        items = [raw_list_item("101", "Python-разработчик", area="Москва",
+                               formats=("REMOTE",), published=100)]
+        site = self._site(items)
+
+        def forbidden(vid):
+            raise hs.VacancyForbidden("Работодатель ограничил доступ к вакансии.")
+
+        site.vacancy = forbidden
+        old_queries = hs.DEFAULT_QUERIES
+        hs.DEFAULT_QUERIES = ["q"]
+        try:
+            res = hd.collect_search(site, set(), set(), 25)
+        finally:
+            hs.DEFAULT_QUERIES = old_queries
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(res["vacancies"], [])
+        self.assertIsNone(res["block_error"])
+
     def test_limit_25_kept(self):
         items = [
             raw_list_item(str(200 + i), "Python-разработчик", area="Москва",
@@ -1072,6 +1091,45 @@ class ArchiveCheckTests(DailyBase):
         self.assertFalse(arch.called)
         self.assertIsNotNone(out["block_error"])
         self.assertTrue(out["ok"])
+
+    def test_forbidden_vacancy_does_not_block_collection(self):
+        state_data = {"applicantNegotiations": {"topicList": [
+            {"id": 1, "vacancyId": 10, "chatId": 100,
+             "creationTime": "2026-12-22T17:35:00+03:00",
+             "lastState": "RESPONSE", "discardReason": None,
+             "lastModified": "2026-12-22T17:35:00+03:00"},
+        ]}, "vacanciesShort": {"vacanciesList": [
+            {"vacancyId": 10, "name": "Backend-разработчик (Python)",
+             "company": {"name": "ООО Пример"}},
+        ]}}
+
+        class FakeSite:
+            def fetch(self, url, cookie=None):
+                return "RAW"
+
+            def state(self, raw):
+                return state_data
+
+        chat_data = {"chat": {"currentParticipantId": "1", "messages": {"items": [
+            {"id": 1, "participantId": "1", "text": "Мой отклик",
+             "creationTime": "2026-12-22T17:35:00+03:00"},
+        ]}}}
+        prev_state = {"last_seen_message_ids": {},
+                      "last_status_sync_at": "2026-12-23 09:00:00",
+                      "archived_vacancies": {}}
+        with mock.patch.object(hd.hs, "fetch_chat_data", return_value=chat_data), \
+                mock.patch.object(hd.hs, "vacancy_archived", return_value="forbidden"):
+            out = hd.collect_negotiations(FakeSite(), "sid=1", prev_state,
+                                          datetime(2026, 12, 23, 15, 0))
+        self.assertTrue(out["ok"])
+        self.assertIsNone(out["block_error"])
+        self.assertEqual(out["errors"], [])
+        self.assertEqual(out["newly_archived"], [])
+        self.assertEqual(out["archived_vacancies"], {})
+        row = out["status_rows"][0]
+        self.assertEqual(row["vid"], "10")
+        self.assertFalse(row["archived"])
+        self.assertEqual(row["status_label"], "В рассмотрении (ждём ответа)")
 
     def test_build_report_archive_column_keeps_refusal(self):
         result = {"new_search": [], "new_recs": [],

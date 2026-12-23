@@ -459,6 +459,8 @@ def collect_negotiations(site, cookie, prev_state, now_naive_dt):
                     archived_now.pop(vid, None)
                     restored_archived.append(vid)
                     log.info("архив: вакансия %s больше не в архиве", vid)
+            elif flag == "forbidden":
+                log.info("архив: вакансия %s — доступ ограничен работодателем", vid)
             elif flag is None:
                 out["errors"].append(f"Проверка архива {vid}: статус не определён")
     out["archived_vacancies"] = archived_now
@@ -682,6 +684,9 @@ def collect_search(site, seen, applied, limit):
                 continue
             out["errors"].append(f"Карточка {vid}: {exc}")
             continue
+        except hs.VacancyForbidden:
+            log.info("поиск: вакансия %s закрыта для просмотра — пропускаю", vid)
+            continue
         except Exception as exc:  # noqa: BLE001
             if _is_block_text(str(exc)):
                 out["block_error"] = BlockedError(str(exc))
@@ -744,6 +749,9 @@ def collect_recommendations(site, cookie, resume_id, seen, applied,
             if exc.status == 404:
                 continue
             out["errors"].append(f"Карточка рекомендации {vid}: {exc}")
+            continue
+        except hs.VacancyForbidden:
+            log.info("рекомендации: вакансия %s закрыта для просмотра — пропускаю", vid)
             continue
         except Exception as exc:  # noqa: BLE001
             msg = str(exc)

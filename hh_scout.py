@@ -165,6 +165,9 @@ PROMPT = """Критерии отбора (пример — отредактир
 class ScoutError(Exception):
     pass
 
+class VacancyForbidden(ScoutError):
+    """Доступ к конкретной вакансии ограничен работодателем (не блокировка HH)."""
+
 class APIError(ScoutError):
     def __init__(self, status, retry_after=None):
         self.status = status
@@ -459,6 +462,16 @@ class Site:
             if exc.code == 404:
                 raise APIError(404) from None
             if exc.code == 403:
+                body = ""
+                try:
+                    body = exc.read().decode("utf-8", "replace")
+                except Exception:
+                    pass
+                if ("/vacancy/" in url
+                        and ('data-qa="role-forbidden-page"' in body
+                             or "Вам недоступна эта вакансия" in body)):
+                    raise VacancyForbidden(
+                        "Работодатель ограничил доступ к вакансии.") from None
                 raise ScoutError(
                     "hh.ru вернул HTTP 403 (ограничение доступа или проверка). Сбор остановлен.") from None
             raise APIError(exc.code, retry) from None
@@ -556,11 +569,14 @@ def vacancy_archived(site, vid, cookie=None):
     """Проверить, находится ли вакансия в архиве hh.ru.
 
     True — в архиве (включая HTTP 404/страницу с сообщением об архиве),
-    False — активна, None — не удалось определить по данным страницы.
+    False — активна, None — не удалось определить по данным страницы,
+    "forbidden" — доступ к вакансии ограничил работодатель (не блокировка HH).
     """
     url = site.base + "/vacancy/" + quote(str(vid), safe="")
     try:
         raw = site.fetch(url, cookie=cookie)
+    except VacancyForbidden:
+        return "forbidden"
     except APIError as exc:
         if exc.status == 404:
             return True

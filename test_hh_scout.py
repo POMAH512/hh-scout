@@ -652,16 +652,21 @@ class VacancyArchiveTests(unittest.TestCase):
         from unittest import mock
         from urllib.error import HTTPError
 
-        body = ('<html><div data-qa="role-forbidden-page">'
-                'Вам недоступна эта вакансия. Работодатель ограничил доступ'
-                '</div></html>').encode("utf-8")
-        err = HTTPError("https://hh.ru/vacancy/10", 403, "Forbidden", {},
-                        io.BytesIO(body))
-        with mock.patch.object(h.time, "sleep"), \
-                mock.patch.object(h, "SITE_OPENER") as opener:
-            opener.open.side_effect = err
-            with self.assertRaises(h.VacancyForbidden):
-                h.Site().fetch("https://hh.ru/vacancy/10")
+        bodies = (
+            '<html><div data-qa="role-forbidden-page">'
+            'Вам недоступна эта вакансия. Работодатель ограничил доступ'
+            '</div></html>',
+            '<html><div data-qa="vacancy-status-notice__reason">'
+            'Работодатель ограничил доступ к вакансии</div></html>',
+        )
+        for text in bodies:
+            err = HTTPError("https://hh.ru/vacancy/10", 403, "Forbidden", {},
+                            io.BytesIO(text.encode("utf-8")))
+            with mock.patch.object(h.time, "sleep"), \
+                    mock.patch.object(h, "SITE_OPENER") as opener:
+                opener.open.side_effect = err
+                with self.assertRaises(h.VacancyForbidden):
+                    h.Site().fetch("https://hh.ru/vacancy/10")
         err2 = HTTPError("https://hh.ru/search/vacancy", 403, "Forbidden", {},
                          io.BytesIO(b"<html>blocked</html>"))
         with mock.patch.object(h.time, "sleep"), \

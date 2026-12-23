@@ -469,6 +469,8 @@ class Site:
                     pass
                 if ("/vacancy/" in url
                         and ('data-qa="role-forbidden-page"' in body
+                             or 'data-qa="vacancy-status-notice__reason"' in body
+                             or '"vacancyStatusForbidden":true' in body
                              or "Вам недоступна эта вакансия" in body)):
                     raise VacancyForbidden(
                         "Работодатель ограничил доступ к вакансии.") from None

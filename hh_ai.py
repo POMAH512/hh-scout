@@ -27,6 +27,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -92,8 +93,48 @@ category="recommend" — уверенно подходит; category="clarify" �
 Если подходящих вакансий нет, верни {"recommendations": []}."""
 
 
+RESPONSE_JSON_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "vacancy_recommendations",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "recommendations": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "vacancy_id": {"type": "string"},
+                            "category": {"type": "string",
+                                         "enum": ["recommend", "clarify"]},
+                            "why_fit": {"type": "string"},
+                            "gaps": {"type": "string"},
+                            "risks": {"type": "string"},
+                            "questions": {"type": "array",
+                                          "items": {"type": "string"}},
+                            "cover_letter": {"type": "string"},
+                        },
+                        "required": ["vacancy_id", "category", "why_fit",
+                                     "gaps", "risks", "questions", "cover_letter"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["recommendations"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
 class AIError(Exception):
     """Ошибка конфигурации, сети, API модели или разбора ответа."""
+
+
+class ModelJSONError(AIError):
+    """Ответ модели не является корректным/полным JSON (можно повторить/раздробить пакет)."""
 
 
 class AIConfigError(AIError):
@@ -114,7 +155,7 @@ class AIConfig:
     total_timeout: float = 600.0
     batch_size: int = 5
     max_vacancies: int = 0
-    max_output_tokens: int = 3000
+    max_output_tokens: int = 8000
     max_input_chars: int = 90000
     run_token_limit: int = 300000
     month_token_limit: int = 0
@@ -125,6 +166,8 @@ class AIConfig:
     est_chars_per_token: float = 2.0
     temperature: float = 0.2
     user_agent: str = "curl/8.5.0"
+    structured_output: str = "json_schema"
+    json_retries: int = 1
 
     @classmethod
     def from_env(cls) -> "AIConfig":
@@ -144,6 +187,11 @@ class AIConfig:
                 raise AIConfigError(f"Некорректное значение {name}") from None
 
         enabled = text("HH_AI_ENABLED", "").lower() in ("1", "true", "yes", "on")
+        structured = text("HH_AI_STRUCTURED_OUTPUT", "json_schema").lower()
+        if structured in ("off", "none", "false", "0", "no"):
+            structured = ""
+        if structured not in ("", "json_object", "json_schema"):
+            raise AIConfigError("Некорректное значение HH_AI_STRUCTURED_OUTPUT")
         default_prefs = str(Path(__file__).with_name("candidate_preferences.md"))
         default_usage = str(hh_config.Paths.from_env().usage)
         return cls(
@@ -159,7 +207,7 @@ class AIConfig:
             total_timeout=max(10.0, num("HH_AI_TOTAL_TIMEOUT_SECONDS", 600.0, float)),
             batch_size=max(1, num("HH_AI_BATCH_SIZE", 5, int)),
             max_vacancies=max(0, num("HH_AI_MAX_VACANCIES", 0, int)),
-            max_output_tokens=max(128, num("HH_AI_MAX_OUTPUT_TOKENS", 3000, int)),
+            max_output_tokens=max(128, num("HH_AI_MAX_OUTPUT_TOKENS", 8000, int)),
             max_input_chars=max(0, num("HH_AI_MAX_INPUT_CHARS", 90000, int)),
             run_token_limit=max(0, num("HH_AI_RUN_TOKEN_LIMIT", 300000, int)),
             month_token_limit=max(0, num("HH_AI_MONTH_TOKEN_LIMIT", 0, int)),
@@ -170,6 +218,8 @@ class AIConfig:
             est_chars_per_token=max(0.5, num("HH_AI_EST_CHARS_PER_TOKEN", 2.0, float)),
             temperature=num("HH_AI_TEMPERATURE", 0.2, float),
             user_agent=text("HH_AI_USER_AGENT", "curl/8.5.0") or "curl/8.5.0",
+            structured_output=structured,
+            json_retries=min(5, max(0, num("HH_AI_JSON_RETRIES", 1, int))),
         )
 
     def get_api_key(self) -> str:
@@ -287,7 +337,8 @@ def call_llm(messages, cfg, timeout):
     """Один запрос к OpenAI-совместимому chat/completions; возвращает content/usage.
 
     Сырые ответы/тела ошибок API не логируются и не попадают в текст ошибок,
-    чтобы не раскрывать приватные данные.
+    чтобы не раскрывать приватные данные. finish_reason возвращается для диагностики;
+    при поддержке провайдером включается структурированный вывод (response_format).
     """
     key = cfg.get_api_key()
     url = cfg.base_url.rstrip("/") + "/chat/completions"
@@ -306,20 +357,38 @@ def call_llm(messages, cfg, timeout):
         "max_tokens": cfg.max_output_tokens,
         "stream": False,
     }
-    request = urllib.request.Request(
-        url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers=headers, method="POST")
+    structured = str(getattr(cfg, "structured_output", "") or "").strip().lower()
+    if structured == "json_schema":
+        payload["response_format"] = RESPONSE_JSON_SCHEMA
+    elif structured == "json_object":
+        payload["response_format"] = {"type": "json_object"}
     timeout = max(1.0, float(timeout or cfg.timeout))
+
+    def _post(body):
+        request = urllib.request.Request(
+            url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            retry = exc.headers.get("Retry-After") if exc.headers else None
+            suffix = f" (Retry-After: {retry})" if retry and str(retry).strip().isdigit() else ""
+            raise AIError(f"LLM API вернул HTTP {exc.code}{suffix}") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise AIError(f"LLM API недоступен или тайм-аут: {reason}") from None
+
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read()
-    except urllib.error.HTTPError as exc:
-        retry = exc.headers.get("Retry-After") if exc.headers else None
-        suffix = f" (Retry-After: {retry})" if retry and str(retry).strip().isdigit() else ""
-        raise AIError(f"LLM API вернул HTTP {exc.code}{suffix}") from None
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise AIError(f"LLM API недоступен или тайм-аут: {reason}") from None
+        raw = _post(payload)
+    except AIError as exc:
+        if payload.get("response_format") and "HTTP 400" in str(exc):
+            log.warning("ИИ: провайдер отклонил response_format (%s) — повторяю без "
+                        "структурированного вывода", structured)
+            payload.pop("response_format", None)
+            raw = _post(payload)
+        else:
+            raise
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeError, ValueError):
@@ -329,12 +398,15 @@ def call_llm(messages, cfg, timeout):
     choices = data.get("choices") or []
     if not choices or not isinstance(choices[0], dict):
         raise AIError("LLM API не вернул choices.")
-    message = choices[0].get("message") or {}
+    choice = choices[0]
+    message = choice.get("message") or {}
     content = message.get("content")
     if not isinstance(content, str) or not content.strip():
         raise AIError("Модель вернула пустой ответ.")
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-    return {"content": content, "usage": usage, "model": data.get("model") or cfg.model}
+    return {"content": content, "usage": usage,
+            "model": data.get("model") or cfg.model,
+            "finish_reason": choice.get("finish_reason")}
 
 
 def build_user_prompt(preferences, resume, records, nonce):
@@ -525,15 +597,15 @@ def _extract_model_json(content):
         pass
     starts = [i for i in (text.find("{"), text.find("[")) if i >= 0]
     if not starts:
-        raise AIError("ответ модели не содержит JSON")
+        raise ModelJSONError("ответ модели не содержит JSON")
     start = min(starts)
     end = text.rfind("}" if text[start] == "{" else "]")
     if end <= start:
-        raise AIError("ответ модели содержит незавершённый JSON")
+        raise ModelJSONError("ответ модели содержит незавершённый JSON")
     try:
         return json.loads(text[start:end + 1])
     except ValueError as exc:
-        raise AIError(f"не удалось разобрать JSON ответа модели: {exc}") from None
+        raise ModelJSONError(f"не удалось разобрать JSON ответа модели: {exc}") from None
 
 
 def _model_text(value):
@@ -601,9 +673,9 @@ def parse_model_response(content, known_ids, diagnostics=None):
         if items is None and ("vacancy_id" in data or "id" in data):
             items = [data]
     else:
-        raise AIError("ответ модели имеет неожиданный тип JSON")
+        raise ModelJSONError("ответ модели имеет неожиданный тип JSON")
     if not isinstance(items, list):
-        raise AIError("в ответе модели нет списка recommendations")
+        raise ModelJSONError("в ответе модели нет списка recommendations")
     out = {}
     invalid = {"malformed": 0, "unknown_id": 0, "bad_category": 0, "duplicate": 0}
     for item in items:
@@ -655,8 +727,8 @@ def parse_model_response(content, known_ids, diagnostics=None):
             ) if invalid[key])
         _diagnostic(diagnostics, f"валидация ответа модели: пропущено записей — {parts}")
     if items and not out and skipped:
-        raise AIError("модель вернула только некорректные рекомендации "
-                      f"(пропущено записей: {skipped})")
+        raise ModelJSONError("модель вернула только некорректные рекомендации "
+                             f"(пропущено записей: {skipped})")
     return out
 
 
@@ -681,6 +753,11 @@ def analyze_vacancies(records, resume, preferences, cfg, chat_fn=None,
     """Проанализировать записи вакансий батчами. Не бросает ошибки LLM наружу:
     они копятся в result['errors'], частичные результаты сохраняются.
 
+    При ошибке разбора JSON пакет повторяется ограниченное число раз
+    (HH_AI_JSON_RETRIES), затем делится пополам вплоть до одной вакансии.
+    Успешно обработанные вакансии не анализируются повторно; необработанные
+    возвращаются в result['unprocessed_ids'].
+
     Перед каждым запросом рассчитывается консервативная оценка входных токенов и
     максимально возможная стоимость (с учётом max_output_tokens); если прогноз
     превышает оставшийся лимит токенов/стоимости — запрос не отправляется.
@@ -698,6 +775,8 @@ def analyze_vacancies(records, resume, preferences, cfg, chat_fn=None,
         "total": total,
         "considered": len(selected),
         "analyzed": 0,
+        "analyzed_ids": [],
+        "unprocessed_ids": [],
         "batches_total": 0,
         "batches_done": 0,
         "recommendations": [],
@@ -725,8 +804,10 @@ def analyze_vacancies(records, resume, preferences, cfg, chat_fn=None,
     run_cost = 0.0
     estimated_usage_calls = 0
     processed = 0
+    processed_ids = set()
     deadline = time.monotonic() + cfg.total_timeout
     nonce = nonce or secrets.token_hex(8)
+    json_retries = max(0, int(getattr(cfg, "json_retries", 1) or 0))
 
     def projected_budget_stop(est_input_tokens):
         max_output = max(0, int(cfg.max_output_tokens))
@@ -759,90 +840,138 @@ def analyze_vacancies(records, resume, preferences, cfg, chat_fn=None,
                         f"(всего {int(limit)})")
         return None
 
-    for batch in batches:
-        remaining = deadline - time.monotonic()
-        if remaining <= 1.0:
-            notes.append(f"остановлено по общему тайм-ауту ({cfg.total_timeout:g} с): "
-                         f"обработано {processed} из {len(selected)}")
-            break
+    queue = deque(batches)
+    stopped = False
+    while queue and not stopped:
+        batch = list(queue.popleft())
         batch_ids = [r["id"] for r in batch]
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": build_user_prompt(preferences, resume, batch, nonce)},
-        ]
-        est_input_tokens = estimate_input_tokens(messages, cfg)
-        stop = projected_budget_stop(est_input_tokens)
-        if stop:
-            notes.append(f"{stop}; обработано {processed} из {len(selected)}")
-            break
-        timeout = min(cfg.timeout, remaining)
-        batch_diag = []
-        try:
-            if chat_fn is None:
-                response = call_llm(messages, cfg, timeout)
-            else:
-                response = chat_fn(messages, timeout)
-            if isinstance(response, dict):
-                content = response.get("content") or ""
-                usage_data = (response.get("usage")
-                              if isinstance(response.get("usage"), dict) else {})
-            else:
-                content, usage_data = str(response or ""), {}
-            raw_input = usage_data.get("prompt_tokens")
-            if raw_input is None:
-                raw_input = usage_data.get("input_tokens")
-            raw_output = usage_data.get("completion_tokens")
-            if raw_output is None:
-                raw_output = usage_data.get("output_tokens")
-            input_tokens = int(raw_input) if raw_input is not None else 0
-            output_tokens = int(raw_output) if raw_output is not None else 0
-            usage_estimated = False
-            if not input_tokens and not output_tokens:
-                usage_estimated = True
-                input_tokens = est_input_tokens
-                output_tokens = cfg.max_output_tokens
-                message = (f"провайдер не вернул usage; расход оценён консервативно: "
-                           f"вход≈{input_tokens}, выход≤{output_tokens} токенов")
-                diagnostics.append(message)
-                log.warning("ИИ: %s", message)
-            else:
-                if not input_tokens:
+        attempt = 0
+        max_attempts = 1 + json_retries
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 1.0:
+                notes.append(f"остановлено по общему тайм-ауту ({cfg.total_timeout:g} с): "
+                             f"обработано {processed} из {len(selected)}")
+                stopped = True
+                break
+            messages = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": build_user_prompt(preferences, resume, batch, nonce)},
+            ]
+            est_input_tokens = estimate_input_tokens(messages, cfg)
+            stop = projected_budget_stop(est_input_tokens)
+            if stop:
+                notes.append(f"{stop}; обработано {processed} из {len(selected)}")
+                stopped = True
+                break
+            timeout = min(cfg.timeout, remaining)
+            batch_diag = []
+            content = ""
+            finish_reason = None
+            try:
+                if chat_fn is None:
+                    response = call_llm(messages, cfg, timeout)
+                else:
+                    response = chat_fn(messages, timeout)
+                if isinstance(response, dict):
+                    content = response.get("content") or ""
+                    usage_data = (response.get("usage")
+                                  if isinstance(response.get("usage"), dict) else {})
+                    finish_reason = response.get("finish_reason")
+                else:
+                    content, usage_data = str(response or ""), {}
+                raw_input = usage_data.get("prompt_tokens")
+                if raw_input is None:
+                    raw_input = usage_data.get("input_tokens")
+                raw_output = usage_data.get("completion_tokens")
+                if raw_output is None:
+                    raw_output = usage_data.get("output_tokens")
+                input_tokens = int(raw_input) if raw_input is not None else 0
+                output_tokens = int(raw_output) if raw_output is not None else 0
+                usage_estimated = False
+                if not input_tokens and not output_tokens:
                     usage_estimated = True
                     input_tokens = est_input_tokens
-                if not output_tokens:
-                    usage_estimated = True
                     output_tokens = cfg.max_output_tokens
-                if usage_estimated:
-                    message = ("провайдер вернул неполный usage; недостающие токены "
-                               f"оценены консервативно (вход≈{input_tokens}, "
-                               f"выход≤{output_tokens})")
+                    message = (f"провайдер не вернул usage; расход оценён консервативно: "
+                               f"вход≈{input_tokens}, выход≤{output_tokens} токенов")
                     diagnostics.append(message)
                     log.warning("ИИ: %s", message)
-            cost = estimate_cost(cfg, input_tokens, output_tokens)
-            tracker.add(input_tokens, output_tokens, cost,
-                        usage_estimated=usage_estimated)
-            run_input_tokens += input_tokens
-            run_output_tokens += output_tokens
-            run_tokens += input_tokens + output_tokens
-            run_cost += cost
-            base_result["usage"]["requests"] += 1
-            if usage_estimated:
-                estimated_usage_calls += 1
-            parsed = parse_model_response(content, batch_ids, diagnostics=batch_diag)
-            diagnostics.extend(batch_diag)
-            for vid, record in parsed.items():
-                found.setdefault(vid, record)
-            processed += len(batch)
-            base_result["batches_done"] += 1
-        except AIError as exc:
-            diagnostics.extend(batch_diag)
-            errors.append(str(exc))
-            break
-        except Exception as exc:  # noqa: BLE001 — ИИ не должен ломать основной отчёт
-            diagnostics.extend(batch_diag)
-            errors.append(f"непредвиденная ошибка ИИ-анализа: {exc}")
-            break
-    base_result["analyzed"] = processed
+                else:
+                    if not input_tokens:
+                        usage_estimated = True
+                        input_tokens = est_input_tokens
+                    if not output_tokens:
+                        usage_estimated = True
+                        output_tokens = cfg.max_output_tokens
+                    if usage_estimated:
+                        message = ("провайдер вернул неполный usage; недостающие токены "
+                                   f"оценены консервативно (вход≈{input_tokens}, "
+                                   f"выход≤{output_tokens})")
+                        diagnostics.append(message)
+                        log.warning("ИИ: %s", message)
+                cost = estimate_cost(cfg, input_tokens, output_tokens)
+                tracker.add(input_tokens, output_tokens, cost,
+                            usage_estimated=usage_estimated)
+                run_input_tokens += input_tokens
+                run_output_tokens += output_tokens
+                run_tokens += input_tokens + output_tokens
+                run_cost += cost
+                base_result["usage"]["requests"] += 1
+                if usage_estimated:
+                    estimated_usage_calls += 1
+                parsed = parse_model_response(content, batch_ids, diagnostics=batch_diag)
+                diagnostics.extend(batch_diag)
+                for vid, record in parsed.items():
+                    found.setdefault(vid, record)
+                processed += len(batch)
+                processed_ids.update(batch_ids)
+                base_result["batches_done"] += 1
+                break
+            except ModelJSONError as exc:
+                attempt += 1
+                detail = (f"пакет {len(batch_ids)} ({','.join(batch_ids)}): "
+                          f"попытка {attempt}/{max_attempts}, "
+                          f"finish_reason={finish_reason or '—'}, "
+                          f"символов={len(content)}, max_tokens={cfg.max_output_tokens}: "
+                          f"{_one_line(str(exc))}")
+                log.warning("ИИ: JSON не разобран — %s", detail)
+                if content:
+                    log.warning("ИИ: хвост ответа (%d симв.): %r",
+                                len(content), content[-160:])
+                if attempt < max_attempts:
+                    continue
+                if len(batch) > 1:
+                    mid = len(batch) // 2
+                    left, right = batch[:mid], batch[mid:]
+                    diagnostics.append(
+                        f"пакет {len(batch_ids)} вакансий не разобран после {attempt} "
+                        f"попыток — делю на {len(left)} и {len(right)}")
+                    log.warning("ИИ: дробление пакета %s на %d и %d после %d попыток",
+                                batch_ids, len(left), len(right), attempt)
+                    queue.appendleft(right)
+                    queue.appendleft(left)
+                else:
+                    diagnostics.extend(batch_diag)
+                    diagnostics.append(detail)
+                    errors.append(
+                        f"вакансия {batch_ids[0]}: {exc} "
+                        f"(finish_reason={finish_reason or '—'}, "
+                        f"max_tokens={cfg.max_output_tokens})")
+                break
+            except AIError as exc:
+                diagnostics.extend(batch_diag)
+                errors.append(str(exc))
+                stopped = True
+                break
+            except Exception as exc:  # noqa: BLE001 — ИИ не должен ломать основной отчёт
+                diagnostics.extend(batch_diag)
+                errors.append(f"непредвиденная ошибка ИИ-анализа: {exc}")
+                stopped = True
+                break
+    base_result["analyzed"] = len(processed_ids)
+    base_result["analyzed_ids"] = [r["id"] for r in selected if r["id"] in processed_ids]
+    base_result["unprocessed_ids"] = [r["id"] for r in selected if r["id"] not in processed_ids]
     base_result["recommendations"] = [
         found[r["id"]] for r in selected if r["id"] in found
     ]
@@ -997,9 +1126,17 @@ def analyze_report_part(vacancies, config=None, resume=None, chat_fn=None,
 
     Никогда не бросает исключения наружу; ошибки/пропуски сохраняются в полях
     status/reason части, чтобы их можно было показать в общем отчёте.
+    analyzed_ids/unprocessed_ids позволяют повторно обработать только пропущенные
+    вакансии, не трогая уже проанализированные.
     """
     cfg = config or AIConfig.from_env()
     vacs = list(vacancies or [])
+    vac_ids = []
+    for vacancy in vacs:
+        if isinstance(vacancy, dict):
+            vid = str(vacancy.get("id") or "")
+            if vid and vid not in vac_ids:
+                vac_ids.append(vid)
     part = {
         "enabled": bool(cfg.enabled),
         "provider": cfg.provider,
@@ -1008,6 +1145,8 @@ def analyze_report_part(vacancies, config=None, resume=None, chat_fn=None,
         "reason": None,
         "total": len(vacs),
         "analyzed": 0,
+        "analyzed_ids": [],
+        "unprocessed_ids": list(vac_ids) if cfg.enabled else [],
         "recommendations": [],
         "notes": [],
         "diagnostics": [],
@@ -1018,6 +1157,7 @@ def analyze_report_part(vacancies, config=None, resume=None, chat_fn=None,
     if not vacs:
         part["status"] = "no_vacancies"
         part["total"] = 0
+        part["unprocessed_ids"] = []
         return part
     if resume is None and resume_skip_reason:
         part["status"] = "skipped"
@@ -1036,6 +1176,8 @@ def analyze_report_part(vacancies, config=None, resume=None, chat_fn=None,
             "status": "analyzed",
             "total": int(result.get("total") or 0),
             "analyzed": int(result.get("analyzed") or 0),
+            "analyzed_ids": result.get("analyzed_ids") or [],
+            "unprocessed_ids": result.get("unprocessed_ids") or [],
             "recommendations": result.get("recommendations") or [],
             "notes": result.get("notes") or [],
             "diagnostics": result.get("diagnostics") or [],

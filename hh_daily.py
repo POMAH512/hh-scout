@@ -20,6 +20,7 @@ import sys
 import time
 from argparse import Namespace
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import hh_ai
 import hh_config
@@ -969,6 +970,269 @@ def _vacancy_id(vacancy):
     return ""
 
 
+# --------------------------------------------------------------------------- #
+# Очередь повторного ИИ-анализа пропущенных вакансий
+# --------------------------------------------------------------------------- #
+def _normalize_ai_pending(value):
+    out, seen = [], set()
+    for item in value if isinstance(value, list) else []:
+        if not isinstance(item, dict):
+            continue
+        part = Path(str(item.get("part") or "")).name
+        vid = str(item.get("vacancy_id") or "")
+        if not part or not vid.isdigit() or (part, vid) in seen:
+            continue
+        seen.add((part, vid))
+        try:
+            attempts = max(0, int(item.get("attempts") or 0))
+        except (TypeError, ValueError):
+            attempts = 0
+        out.append({
+            "part": part,
+            "vacancy_id": vid,
+            "attempts": attempts,
+            "last_error": str(item.get("last_error") or "")[:500],
+            "added_at": str(item.get("added_at") or ""),
+        })
+    return out
+
+
+def _part_vacancies(part_data):
+    vacs, seen = [], set()
+    for key in ("new_search", "new_recs"):
+        for item in (part_data.get(key) if isinstance(part_data, dict) else []) or []:
+            if not isinstance(item, dict):
+                continue
+            vid = str(item.get("id") or "")
+            if not vid.isdigit() or vid in seen:
+                continue
+            seen.add(vid)
+            vacs.append(item)
+    return vacs
+
+
+def _ai_part_progress(part_data):
+    """Вернуть (все_id, проанализированные_id, необработанные_id) порции."""
+    vacs = _part_vacancies(part_data)
+    ids = [str(v.get("id")) for v in vacs]
+    ai = part_data.get("ai") if isinstance(part_data, dict) else None
+    if not isinstance(ai, dict) or not ai.get("enabled"):
+        return ids, [], []
+    raw = ai.get("analyzed_ids")
+    if isinstance(raw, list):
+        analyzed = []
+        for item in raw:
+            vid = str(item)
+            if vid in ids and vid not in analyzed:
+                analyzed.append(vid)
+    else:
+        try:
+            count = int(ai.get("analyzed") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        count = max(0, min(len(ids), count))
+        analyzed = ids[:count] if ai.get("status") == "analyzed" else []
+    analyzed_set = set(analyzed)
+    return ids, analyzed, [vid for vid in ids if vid not in analyzed_set]
+
+
+def _discover_ai_pending(next_state):
+    pending = _normalize_ai_pending(next_state.get("ai_pending"))
+    known = {(item["part"], item["vacancy_id"]) for item in pending}
+    summary = hh_summary.normalize_summary(next_state.get("summary"))
+    added = 0
+    for ref in summary.get("parts") or []:
+        name = Path(str(ref.get("file") or "")).name
+        if not name:
+            continue
+        path = SUMMARY_DIR / name
+        data = read_json(path, {})
+        if not isinstance(data, dict):
+            continue
+        _ids, _analyzed, unprocessed = _ai_part_progress(data)
+        for vid in unprocessed:
+            key = (name, vid)
+            if key in known:
+                continue
+            known.add(key)
+            pending.append({"part": name, "vacancy_id": vid, "attempts": 0,
+                            "last_error": "", "added_at": ""})
+            added += 1
+    if added:
+        log.info("ИИ-очередь: найдено пропущенных вакансий в порциях: %d", added)
+    return pending
+
+
+def _analysis_processed_ids(ai_part, candidate_ids):
+    if not isinstance(ai_part, dict):
+        return []
+    raw = ai_part.get("analyzed_ids")
+    if isinstance(raw, list):
+        aset = {str(x) for x in raw}
+    else:
+        try:
+            count = int(ai_part.get("analyzed") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        count = max(0, min(len(candidate_ids), count))
+        aset = set(candidate_ids[:count]) if ai_part.get("status") == "analyzed" else set()
+    return [vid for vid in candidate_ids if vid in aset]
+
+
+def _recover_ai_pending(next_state, pending, skip_reason, resume_block_callback):
+    pending = _normalize_ai_pending(pending)
+    if not pending:
+        next_state["ai_pending"] = []
+        return [], False
+    if skip_reason:
+        log.info("ИИ-очередь: %d вакансий отложено — %s", len(pending), skip_reason)
+        next_state["ai_pending"] = pending
+        return pending, False
+    if not hh_ai.enabled():
+        next_state["ai_pending"] = pending
+        return pending, False
+    groups, order = {}, []
+    for item in pending:
+        if item["part"] not in groups:
+            groups[item["part"]] = []
+            order.append(item["part"])
+        groups[item["part"]].append(item)
+    remaining = []
+    changed = False
+    for part_name in order:
+        items = groups[part_name]
+        path = SUMMARY_DIR / Path(part_name).name
+        part_data = read_json(path, None)
+        if not isinstance(part_data, dict):
+            log.warning("ИИ-очередь: порция %s не найдена/повреждена — убираю %d записей",
+                        part_name, len(items))
+            changed = True
+            continue
+        vacs = _part_vacancies(part_data)
+        vac_by_id = {str(v.get("id")): v for v in vacs}
+        ids, analyzed_ids, unprocessed_ids = _ai_part_progress(part_data)
+        unprocessed_set = set(unprocessed_ids)
+        to_process = []
+        for item in items:
+            vid = item["vacancy_id"]
+            if vid not in vac_by_id:
+                log.warning("ИИ-очередь: вакансия %s отсутствует в порции %s — убираю",
+                            vid, part_name)
+                changed = True
+                continue
+            if vid not in unprocessed_set:
+                changed = True
+                continue
+            if vid not in to_process:
+                to_process.append(vid)
+        if not to_process:
+            continue
+        new_ai = hh_ai.analyze_report_part(
+            [vac_by_id[vid] for vid in to_process],
+            resume_skip_reason=skip_reason,
+            resume_block_callback=resume_block_callback)
+        new_processed = _analysis_processed_ids(new_ai, to_process)
+        merged_analyzed = list(analyzed_ids)
+        for vid in new_processed:
+            if vid not in merged_analyzed:
+                merged_analyzed.append(vid)
+        analyzed_set = set(merged_analyzed)
+        remaining_ids = [vid for vid in ids if vid not in analyzed_set]
+        old_ai = part_data.get("ai") if isinstance(part_data.get("ai"), dict) else {}
+        rec_by_id = {}
+        for rec in list(old_ai.get("recommendations") or []) + list(
+                new_ai.get("recommendations") or []):
+            if isinstance(rec, dict):
+                rvid = str(rec.get("vacancy_id") or "")
+                if rvid:
+                    rec_by_id[rvid] = rec
+        recs = [rec_by_id[vid] for vid in ids if vid in rec_by_id]
+        old_diags = [str(x) for x in old_ai.get("diagnostics") or [] if str(x)]
+        new_diags = [str(x) for x in new_ai.get("diagnostics") or [] if str(x)]
+        diags = old_diags + [x for x in new_diags if x not in old_diags]
+        old_notes = [str(x) for x in old_ai.get("notes") or [] if str(x)]
+        new_notes = [str(x) for x in new_ai.get("notes") or [] if str(x)]
+        notes = old_notes + [x for x in new_notes if x not in old_notes]
+        if remaining_ids:
+            new_errors = [str(x) for x in new_ai.get("errors") or [] if str(x)]
+            if new_ai.get("status") in ("skipped", "error"):
+                errors = [str(new_ai.get("reason") or "ИИ-анализ пропущен")]
+            elif new_errors:
+                errors = new_errors
+            else:
+                errors = [str(x) for x in old_ai.get("errors") or [] if str(x)]
+        else:
+            errors = []
+            diags = [d for d in diags
+                     if "не удалось разобрать JSON" not in d
+                     and "max_tokens" not in d
+                     and "дробление пакета" not in d]
+        status = "analyzed" if merged_analyzed else (
+            new_ai.get("status")
+            if new_ai.get("status") in ("skipped", "error") else "analyzed")
+        merged_ai = dict(old_ai)
+        merged_ai.update({
+            "enabled": True,
+            "provider": old_ai.get("provider") or new_ai.get("provider"),
+            "model": old_ai.get("model") or new_ai.get("model"),
+            "status": status,
+            "reason": None if not remaining_ids else (
+                new_ai.get("reason")
+                if new_ai.get("status") in ("skipped", "error")
+                else old_ai.get("reason")),
+            "total": len(ids),
+            "analyzed": len(merged_analyzed),
+            "analyzed_ids": merged_analyzed,
+            "unprocessed_ids": remaining_ids,
+            "recommendations": recs,
+            "notes": notes,
+            "diagnostics": diags,
+            "errors": errors,
+        })
+        part_data["ai"] = merged_ai
+        try:
+            write_json_atomic(path, part_data)
+            changed = True
+        except OSError as exc:
+            log.error("ИИ-очередь: не удалось сохранить порцию %s: %s", part_name, exc)
+            remaining.extend(items)
+            continue
+        log.info("ИИ-очередь: порция %s — обработано %d, проанализировано %d из %d",
+                 part_name, len(new_processed), len(merged_analyzed), len(ids))
+        item_by_vid = {}
+        for item in items:
+            item_by_vid.setdefault(item["vacancy_id"], item)
+        for vid in remaining_ids:
+            base = item_by_vid.get(vid) or {
+                "part": part_name, "vacancy_id": vid, "attempts": 0,
+                "last_error": "", "added_at": "",
+            }
+            kept = dict(base)
+            kept["attempts"] = int(base.get("attempts") or 0) + 1
+            kept["last_error"] = (errors[-1] if errors else "")[:500]
+            remaining.append(kept)
+    remaining = _normalize_ai_pending(remaining)
+    next_state["ai_pending"] = remaining
+    return remaining, changed
+
+
+def _queue_ai_pending(pending, part_file, ai_part):
+    pending = _normalize_ai_pending(pending)
+    if not isinstance(ai_part, dict) or not ai_part.get("enabled"):
+        return pending
+    known = {(item["part"], item["vacancy_id"]) for item in pending}
+    errors = [str(x) for x in ai_part.get("errors") or [] if str(x)]
+    last_error = errors[-1][:500] if errors else ""
+    for raw_vid in ai_part.get("unprocessed_ids") or []:
+        vid = str(raw_vid)
+        if not vid.isdigit() or (part_file, vid) in known:
+            continue
+        known.add((part_file, vid))
+        pending.append({"part": part_file, "vacancy_id": vid, "attempts": 0,
+                        "last_error": last_error, "added_at": ""})
+    return pending
+
+
 def merge_summary_parts(parts):
     new_search, new_recs, seen_vids = [], [], set()
     status_changes, seen_events = [], set()
@@ -1292,6 +1556,7 @@ def run_locked(trigger="scheduled", dry_run=False):
         ai_skip_reason = "нет cookie сессии HH; запрос резюме не выполнялся"
     # --- новое состояние ---
     next_state = copy.deepcopy(state)
+    next_state["ai_pending"] = _normalize_ai_pending(state.get("ai_pending"))
     if next_archived is not None:
         next_state["archived_vacancies"] = next_archived
     alerts = []
@@ -1366,6 +1631,13 @@ def run_locked(trigger="scheduled", dry_run=False):
                 f"{next_state['blocked_until']}."))
             next_state["block_alerted"] = True
 
+    if not dry_run:
+        ai_pending_work = _discover_ai_pending(next_state)
+        if ai_pending_work:
+            ai_pending_work, _recovered = _recover_ai_pending(
+                next_state, ai_pending_work, ai_skip_reason, _register_ai_hh_block)
+            next_state["ai_pending"] = ai_pending_work
+
     # --- отчёт ---
     content = bool(result["new_search"] or result["new_recs"]
                    or result["status_changes"] or result["new_messages"])
@@ -1436,6 +1708,9 @@ def run_locked(trigger="scheduled", dry_run=False):
         summary_work = hh_summary.add_part(
             summary_work, part_path, at=started.strftime("%Y-%m-%d %H:%M"),
             trigger=trigger)
+        if isinstance(ai_part, dict) and ai_part.get("unprocessed_ids"):
+            next_state["ai_pending"] = _queue_ai_pending(
+                next_state.get("ai_pending"), part_path.name, ai_part)
     window = None
     if summary_work.get("parts"):
         def _render_unified(state, parts):

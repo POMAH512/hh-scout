@@ -403,6 +403,14 @@ class ModelResponseTests(unittest.TestCase):
         self.assertEqual(parsed["11"]["category"], "clarify")
         self.assertEqual(parsed["11"]["questions"], ["Удалённо?", "Есть ли команда?"])
 
+    def test_damaged_and_truncated_json_are_model_json_errors(self):
+        for content in (
+                '{"recommendations": [',
+                '{"recommendations": [{"vacancy_id": "1", "category": "recommend", '
+                '"why_fit": "x"'):
+            with self.assertRaises(ai.ModelJSONError):
+                ai.parse_model_response(content, {"1"})
+
     def test_parse_response_errors(self):
         with self.assertRaises(ai.AIError):
             ai.parse_model_response("не JSON", {"1"})
@@ -465,6 +473,100 @@ class AnalyzeTests(unittest.TestCase):
 
     def _cfg(self, **over):
         return make_config(**over)
+
+    @staticmethod
+    def _recs_json(ids):
+        return json.dumps({"recommendations": [
+            {"vacancy_id": vid, "category": "recommend", "why_fit": "Хорошо",
+             "gaps": "—", "risks": "—", "questions": [], "cover_letter": "Письмо"}
+            for vid in ids]}, ensure_ascii=False)
+
+    def test_malformed_json_retried_then_succeeds(self):
+        records = self._records(4)
+        calls = []
+        responses = [
+            {"content": '{"recommendations": [{"vacancy_id": "1", ',
+             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+             "finish_reason": "length"},
+            {"content": self._recs_json(["1"]),
+             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+             "finish_reason": "stop"},
+            {"content": self._recs_json(["3"]),
+             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+             "finish_reason": "stop"},
+        ]
+
+        def fake_chat(messages, timeout):
+            user = messages[1]["content"]
+            ids = [r["id"] for r in records if f'"id":"{r["id"]}"' in user]
+            calls.append(ids)
+            return responses[len(calls) - 1]
+
+        cfg = self._cfg(batch_size=2, json_retries=1)
+        with tempfile.TemporaryDirectory() as td:
+            result = ai.analyze_vacancies(
+                records, {"title": "x"}, "K", cfg, chat_fn=fake_chat,
+                usage=ai.UsageTracker(Path(td) / "u.json", persist=False))
+        self.assertEqual(calls, [["1", "2"], ["1", "2"], ["3", "4"]])
+        self.assertEqual(result["analyzed"], 4)
+        self.assertEqual(result["analyzed_ids"], ["1", "2", "3", "4"])
+        self.assertEqual(result["unprocessed_ids"], [])
+        self.assertEqual([r["vacancy_id"] for r in result["recommendations"]], ["1", "3"])
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["usage"]["requests"], 3)
+
+    def test_truncated_json_splits_batch_to_singles(self):
+        records = self._records(2)
+        calls = []
+
+        def fake_chat(messages, timeout):
+            user = messages[1]["content"]
+            ids = [r["id"] for r in records if f'"id":"{r["id"]}"' in user]
+            calls.append(ids)
+            if len(ids) > 1:
+                return {"content": '{"recommendations": [{"vacancy_id": "2", '
+                                   '"category": "recommend"',
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                        "finish_reason": "length"}
+            return {"content": self._recs_json([ids[0]]),
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    "finish_reason": "stop"}
+
+        cfg = self._cfg(batch_size=2, json_retries=1)
+        result = ai.analyze_vacancies(records, {"title": "x"}, "K", cfg, chat_fn=fake_chat)
+        self.assertEqual(calls, [["1", "2"], ["1", "2"], ["1"], ["2"]])
+        self.assertEqual(result["analyzed"], 2)
+        self.assertEqual(result["analyzed_ids"], ["1", "2"])
+        self.assertEqual(result["unprocessed_ids"], [])
+        self.assertEqual(result["errors"], [])
+        self.assertTrue(any("делю на 1 и 1" in d for d in result["diagnostics"]))
+
+    def test_single_failure_keeps_successes_and_unprocessed(self):
+        records = self._records(3)
+        calls = []
+
+        def fake_chat(messages, timeout):
+            user = messages[1]["content"]
+            ids = [r["id"] for r in records if f'"id":"{r["id"]}"' in user]
+            calls.append(ids)
+            if "1" in ids:
+                return {"content": '{"recommendations": [',
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                        "finish_reason": "length"}
+            return {"content": self._recs_json([ids[0]]),
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    "finish_reason": "stop"}
+
+        cfg = self._cfg(batch_size=2, json_retries=1)
+        result = ai.analyze_vacancies(records, {"title": "x"}, "K", cfg, chat_fn=fake_chat)
+        self.assertEqual(calls, [["1", "2"], ["1", "2"], ["1"], ["1"], ["2"], ["3"]])
+        self.assertEqual(result["analyzed"], 2)
+        self.assertEqual(result["analyzed_ids"], ["2", "3"])
+        self.assertEqual(result["unprocessed_ids"], ["1"])
+        self.assertEqual([r["vacancy_id"] for r in result["recommendations"]], ["2", "3"])
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertIn("вакансия 1", result["errors"][0])
+        self.assertIn("finish_reason=length", result["errors"][0])
 
     def test_batches_and_order(self):
         records = self._records(3)
@@ -816,6 +918,15 @@ class AppendAndConfigTests(unittest.TestCase):
         self.assertIn("Полное описание обязанностей", user_prompt)
         self.assertNotIn("must-not-be-sent@example.com", user_prompt)
 
+    def test_analyze_report_part_marks_unprocessed_on_skip(self):
+        cfg = make_config(enabled=True)
+        part = ai.analyze_report_part(
+            [{"id": "1"}, {"id": "2"}], config=cfg,
+            resume_skip_reason="нет сессии")
+        self.assertEqual(part["status"], "skipped")
+        self.assertEqual(part["unprocessed_ids"], ["1", "2"])
+        self.assertEqual(part["analyzed_ids"], [])
+
     def test_config_from_env_and_key_file(self):
         with tempfile.TemporaryDirectory() as td:
             key_file = Path(td) / "key"
@@ -829,6 +940,9 @@ class AppendAndConfigTests(unittest.TestCase):
                 "HH_AI_PRICE_INPUT_PER_MTOK": "0.15",
                 "HH_AI_PRICE_OUTPUT_PER_MTOK": "0.5",
                 "HH_AI_EST_CHARS_PER_TOKEN": "2.5",
+                "HH_AI_MAX_OUTPUT_TOKENS": "7000",
+                "HH_AI_STRUCTURED_OUTPUT": "json_object",
+                "HH_AI_JSON_RETRIES": "2",
             }
             with mock.patch.dict(os.environ, env, clear=False):
                 cfg = ai.AIConfig.from_env()
@@ -838,6 +952,9 @@ class AppendAndConfigTests(unittest.TestCase):
             self.assertEqual(cfg.run_token_limit, 150000)
             self.assertEqual(cfg.month_cost_limit, 1.5)
             self.assertEqual(cfg.est_chars_per_token, 2.5)
+            self.assertEqual(cfg.max_output_tokens, 7000)
+            self.assertEqual(cfg.structured_output, "json_object")
+            self.assertEqual(cfg.json_retries, 2)
             self.assertEqual(cfg.get_api_key(), "secret-key")
             self.assertNotIn("secret-key", repr(cfg))
 
@@ -858,7 +975,7 @@ class CallLLMTests(unittest.TestCase):
                 return False
             def read(self):
                 return json.dumps({"model": "glm-5.3-flash", "choices": [
-                    {"message": {"content": "ok"}}],
+                    {"message": {"content": "ok"}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 3, "completion_tokens": 2}}).encode()
 
         def fake_urlopen(request, timeout=None):
@@ -872,6 +989,7 @@ class CallLLMTests(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
             result = ai.call_llm([{"role": "user", "content": "привет"}], cfg, 33)
         self.assertEqual(result["content"], "ok")
+        self.assertEqual(result["finish_reason"], "stop")
         self.assertEqual(captured["url"], ai.DEFAULT_BASE_URL + "/chat/completions")
         headers = {k.lower(): v for k, v in captured["headers"].items()}
         self.assertEqual(headers["authorization"], "Bearer k-secret")
@@ -879,7 +997,36 @@ class CallLLMTests(unittest.TestCase):
         self.assertIn("user-agent", headers)
         self.assertEqual(captured["body"]["model"], "glm-5.3-flash")
         self.assertEqual(captured["body"]["max_tokens"], 1000)
+        self.assertEqual(captured["body"]["response_format"],
+                         ai.RESPONSE_JSON_SCHEMA)
         self.assertEqual(captured["timeout"], 33)
+
+    def test_call_llm_response_format_fallback_on_400(self):
+        calls = []
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return json.dumps({"choices": [
+                    {"message": {"content": "ok"}, "finish_reason": "stop"}]}).encode()
+
+        def fake_urlopen(request, timeout=None):
+            body = json.loads(request.data.decode())
+            calls.append(body)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError("http://x", 400, "Bad Request", {}, io.BytesIO(b""))
+            return FakeResponse()
+
+        cfg = make_config()
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            result = ai.call_llm([{"role": "user", "content": "x"}], cfg, 10)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("response_format", calls[0])
+        self.assertNotIn("response_format", calls[1])
+        self.assertEqual(result["content"], "ok")
 
     def test_call_llm_http_error_no_raw_body(self):
         err = urllib.error.HTTPError(

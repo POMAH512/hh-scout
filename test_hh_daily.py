@@ -550,6 +550,134 @@ class CumulativeSummaryTests(DailyBase):
         self.assertIn("why-10", p3[0]["text"])
         self.assertIn("why-20", p3[0]["text"])
 
+    def test_ai_pending_recovers_only_unprocessed_and_clears_old_errors(self):
+        first_calls = []
+
+        def fake_first(vacancies, **kwargs):
+            ids = [str(v.get("id") or "") for v in vacancies]
+            first_calls.append(ids)
+            return {
+                "enabled": True, "provider": "p", "model": "m",
+                "status": "analyzed", "reason": None,
+                "total": len(ids), "analyzed": 2,
+                "analyzed_ids": ids[:2], "unprocessed_ids": ids[2:],
+                "recommendations": [{
+                    "vacancy_id": ids[0], "category": "recommend",
+                    "why_fit": "why-10", "gaps": "g", "risks": "r",
+                    "questions": [], "cover_letter": "letter-10"}],
+                "notes": [], "diagnostics": [],
+                "errors": ["вакансия 30: Expecting ',' delimiter"],
+            }
+
+        with mock.patch.object(hd.hh_ai, "enabled", return_value=True), \
+                mock.patch.object(hd.hh_ai, "analyze_report_part",
+                                  side_effect=fake_first):
+            p1 = self._run("scheduled", ("10", "20", "30"))
+        self.assertEqual(first_calls, [["10", "20", "30"]])
+        self.assertIn("2 из 3", p1[0]["text"])
+        self.assertIn("Expecting", p1[0]["text"])
+        st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
+        self.assertEqual(len(st["ai_pending"]), 1)
+        self.assertEqual(st["ai_pending"][0]["vacancy_id"], "30")
+        part_file = st["ai_pending"][0]["part"]
+
+        second_calls = []
+
+        def fake_second(vacancies, **kwargs):
+            ids = [str(v.get("id") or "") for v in vacancies]
+            second_calls.append(ids)
+            return {
+                "enabled": True, "provider": "p", "model": "m",
+                "status": "analyzed", "reason": None,
+                "total": 1, "analyzed": 1,
+                "analyzed_ids": ["30"], "unprocessed_ids": [],
+                "recommendations": [{
+                    "vacancy_id": "30", "category": "recommend",
+                    "why_fit": "why-30", "gaps": "g", "risks": "r",
+                    "questions": [], "cover_letter": "letter-30"}],
+                "notes": [], "diagnostics": [], "errors": [],
+            }
+
+        with mock.patch.object(hd.hh_ai, "enabled", return_value=True), \
+                mock.patch.object(hd.hh_ai, "analyze_report_part",
+                                  side_effect=fake_second):
+            p2 = self._run("scheduled", ())
+        self.assertEqual(second_calls, [["30"]])
+        self.assertIn("3 из 3", p2[0]["text"])
+        self.assertNotIn("Expecting", p2[0]["text"])
+        self.assertIn("why-10", p2[0]["text"])
+        self.assertIn("why-30", p2[0]["text"])
+        st = json.loads(hd.DAILY_STATE.read_text(encoding="utf-8"))
+        self.assertEqual(st["ai_pending"], [])
+        part = json.loads((hd.SUMMARY_DIR / part_file).read_text(encoding="utf-8"))
+        self.assertEqual(part["ai"]["analyzed_ids"], ["10", "20", "30"])
+        self.assertEqual(part["ai"]["unprocessed_ids"], [])
+        self.assertEqual(part["ai"]["errors"], [])
+        self.assertEqual([r["vacancy_id"] for r in part["ai"]["recommendations"]],
+                         ["10", "30"])
+
+    def test_discover_legacy_part_pending_and_recover(self):
+        part_name = "hh_part_2026-12-25_1500.json"
+        hd.SUMMARY_DIR.mkdir(parents=True, exist_ok=True)
+        rec10 = {"vacancy_id": "10", "category": "recommend",
+                 "why_fit": "why-10", "gaps": "g", "risks": "r",
+                 "questions": [], "cover_letter": "letter-10"}
+        part = {
+            "at": "2026-12-25 15:00",
+            "new_search": [make_vacancy("10"), make_vacancy("20")],
+            "new_recs": [],
+            "ai": {
+                "enabled": True, "provider": "p", "model": "m",
+                "status": "analyzed", "total": 2, "analyzed": 1,
+                "recommendations": [rec10],
+                "errors": ["не удалось разобрать JSON ответа модели: Expecting ',' delimiter"],
+                "notes": [], "diagnostics": [],
+            },
+        }
+        path = hd.SUMMARY_DIR / part_name
+        path.write_text(json.dumps(part, ensure_ascii=False), encoding="utf-8")
+        state = {
+            "summary": {"opened_at": "2026-12-25 15:00",
+                        "parts": [{"file": part_name, "at": "2026-12-25 15:00",
+                                   "trigger": "scheduled"}],
+                        "dropped": {"runs": 0, "until": None}},
+            "ai_pending": [],
+        }
+        pending = hd._discover_ai_pending(state)
+        self.assertEqual([(p["part"], p["vacancy_id"]) for p in pending],
+                         [(part_name, "20")])
+        calls = []
+
+        def fake(vacancies, **kwargs):
+            ids = [str(v.get("id") or "") for v in vacancies]
+            calls.append(ids)
+            return {
+                "enabled": True, "provider": "p", "model": "m",
+                "status": "analyzed", "reason": None,
+                "total": 1, "analyzed": 1,
+                "analyzed_ids": ["20"], "unprocessed_ids": [],
+                "recommendations": [{
+                    "vacancy_id": "20", "category": "recommend",
+                    "why_fit": "why-20", "gaps": "g", "risks": "r",
+                    "questions": [], "cover_letter": "letter-20"}],
+                "notes": [], "diagnostics": [], "errors": [],
+            }
+
+        with mock.patch.object(hd.hh_ai, "enabled", return_value=True), \
+                mock.patch.object(hd.hh_ai, "analyze_report_part", side_effect=fake):
+            remaining, changed = hd._recover_ai_pending(state, pending, None, None)
+        self.assertEqual(calls, [["20"]])
+        self.assertEqual(remaining, [])
+        self.assertTrue(changed)
+        updated = json.loads(path.read_text(encoding="utf-8"))
+        ai = updated["ai"]
+        self.assertEqual(ai["analyzed"], 2)
+        self.assertEqual(ai["analyzed_ids"], ["10", "20"])
+        self.assertEqual(ai["unprocessed_ids"], [])
+        self.assertEqual(ai["errors"], [])
+        self.assertEqual([r["vacancy_id"] for r in ai["recommendations"]],
+                         ["10", "20"])
+
     def _status_row(self, vid, title="Инженер автоматизации"):
         return {
             "vid": vid, "title": title, "company": "ООО Ромашка",
